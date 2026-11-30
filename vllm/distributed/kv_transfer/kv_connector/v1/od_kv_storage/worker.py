@@ -656,7 +656,10 @@ class OdKvStorageConnectorWorker:
     def _async_submit_load_task(self):
         with get_module().stream(self._load_stream):
             for i in range(self._start_layer, self._end_layer):
-                for io_metadata in self._load_input[i]:
+                layer_input = self._load_input[i]
+                if layer_input:
+                    layer_input[0].load_started_at = time.perf_counter()
+                for io_metadata in layer_input:
                     # logger.info(
                         # "[AIV_GET] [LOAD] pid=%d rank=%s request=%s lens=%d",
                         # os.getpid(),
@@ -781,7 +784,13 @@ class OdKvStorageConnectorWorker:
 
         layer_idx = extract_layer_index(layer_name)
 
-        for io_metadata in self._load_input[layer_idx]:
+        layer_input = self._load_input[layer_idx]
+        io_count = len(layer_input)
+        if not io_count:
+            return
+
+        wait_started_at = time.perf_counter()
+        for io_index, io_metadata in enumerate(layer_input, 1):
             ret, result_list = self._storage_interface.xds_wait(
                 io_metadata.batch_io_name,
                 io_metadata.io_num,
@@ -791,6 +800,20 @@ class OdKvStorageConnectorWorker:
             if self._device_type == "cuda":
                 # wait for load finish
                 g = self._done_record_event_queue.get()
+
+            if io_index == io_count:
+                wait_finished_at = time.perf_counter()
+                load_started_at = layer_input[0].load_started_at
+                submit_ms = (
+                    f"{(wait_finished_at - load_started_at) * 1000:.3f}"
+                    if load_started_at is not None and load_started_at <= wait_finished_at
+                    else "n/a"
+                )
+                wait_ms = (wait_finished_at - wait_started_at) * 1000
+                print(
+                    f"xds_get batch={self._batch_id} layer={layer_idx} io_count={io_count} "
+                    f"wait_ms={wait_ms:.3f} submit_to_wait_done_ms={submit_ms}"
+                )
 
             # TODO: add failure management
             if ret != 0:
@@ -866,7 +889,8 @@ class OdKvStorageConnectorWorker:
     def _save_layer_wait_task(
         self,
         layer_idx: int,
-        connector_metadata: OdKvStorageConnectorMetadata
+        connector_metadata: OdKvStorageConnectorMetadata,
+        put_start_times: dict[str, float],
     ) -> None:
         best_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
         layers_to_wait:list[int] = []
@@ -885,6 +909,13 @@ class OdKvStorageConnectorWorker:
                     io_metadata.batch_io_name,
                     io_metadata.io_num,
                     self._store_stream_id
+                )
+                elapsed_ms = (
+                    time.perf_counter() - put_start_times[io_metadata.batch_io_name]
+                ) * 1000
+                print(
+                    f"xds_put layer={idx} io={io_metadata.batch_io_name} "
+                    f"elapsed={elapsed_ms:.3f} ms"
                 )
                 if ret != 0:
                     logger.error(f"put failed! io: {io_metadata.batch_io_name}, result list: {result_list}")
@@ -912,7 +943,9 @@ class OdKvStorageConnectorWorker:
                         f"acl.rt.stream_wait_event failed: {ret}"
                     )
 
+                put_start_times: dict[str, float] = {}
                 for io_metadata in self._store_input[layer_idx]:
+                    put_start_times[io_metadata.batch_io_name] = time.perf_counter()
                     ret = self._storage_interface.xds_put(
                         req_id=io_metadata.batch_io_name,
                         mr_id_list=io_metadata.mr_id_list,
@@ -928,7 +961,7 @@ class OdKvStorageConnectorWorker:
                             f"io={io_metadata.batch_io_name}, ret={ret}"
                         )
 
-                self._save_layer_wait_task(layer_idx, connector_metadata)
+                self._save_layer_wait_task(layer_idx, connector_metadata, put_start_times)
 
         finally:
             destroy_ret = acl.rt.destroy_event(end_event)

@@ -224,6 +224,7 @@ class WorkerBatchIoMetadata:
     storage_offset_list:list[int]
     length_list:list[int]
     block_id_list:list[int]
+    load_started_at: float | None = None
 
     @staticmethod
     def from_params(
