@@ -226,3 +226,15 @@ KVConnectorFactory.register_connector(
     "vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector",
     "HF3FSKVConnector",
 )
+
+# kv storage
+KVConnectorFactory.register_connector(
+    "OdKvStorageConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.od_kv_storage_connector",
+    "OdKvStorageConnector")
+
+# kv storage
+KVConnectorFactory.register_connector(
+    "MockConnector",
+    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mock_connector",
+    "MockConnector")
