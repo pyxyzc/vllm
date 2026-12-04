@@ -191,8 +191,18 @@ class XPUStorageInterface():
 
 
     #@timeit
-    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
-                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
+    def xds_put(
+        self,
+        req_id: str,
+        mr_id_list: list[int],
+        block_hash_list: list[int],
+        hbm_addr_list: list[int],
+        storage_offset_list: list[int],
+        length_list: list[int],
+        stream_id: int,
+        *,
+        end_event: int | None = None,
+    ) -> int:
         '''
             同步接口, 调用2层接口
 
@@ -203,6 +213,7 @@ class XPUStorageInterface():
                 hbm_addr_list:          待存的block相对base地址的偏移list
                 storage_offset_list:    block 在存储侧的偏移list
                 length_list:            每一个block的长度
+                end_event:              NPU 下发前等待的可选 KV 写入完成事件
 
                 tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
             OUTPUT:
@@ -214,6 +225,12 @@ class XPUStorageInterface():
         
         if self.device_type == "npu":
             block_key_list = self.batch_get_block_key(block_hash_list)
+            if end_event is not None:
+                import acl
+
+                wait_ret = acl.rt.stream_wait_event(stream_id, end_event)
+                if wait_ret != 0:
+                    raise RuntimeError(f"acl.rt.stream_wait_event failed: {wait_ret}")
             ret = rdma.aiv_put_batch(
                 stream_id,
                 id,

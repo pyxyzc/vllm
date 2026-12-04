@@ -48,8 +48,18 @@ class FakeXpuStorageWrapper:
                 storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
         return 0
 
-    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
-                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
+    def xds_put(
+        self,
+        req_id: str,
+        mr_id_list: list[int],
+        block_hash_list: list[int],
+        hbm_addr_list: list[int],
+        storage_offset_list: list[int],
+        length_list: list[int],
+        stream_id: int,
+        *,
+        end_event: int | None = None,
+    ) -> int:
         return 0
 
     def xds_wait(self, req_id: str, output_len: int, stream_id: int) -> int:

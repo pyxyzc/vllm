@@ -927,17 +927,9 @@ class OdKvStorageConnectorWorker:
     ):
         try:
             with get_module().stream(self._store_stream):
-                target_npu_stream = self._store_stream.npu_stream
-
-                # 等模型 stream 完成本层 KV 写入
-                ret = acl.rt.stream_wait_event(target_npu_stream, end_event)
-                if ret != 0:
-                    raise RuntimeError(
-                        f"acl.rt.stream_wait_event failed: {ret}"
-                    )
-
                 put_start_times: dict[str, float] = {}
-                for io_metadata in self._store_input[layer_idx]:
+                # One event orders all batches on this layer's store stream.
+                for batch_idx, io_metadata in enumerate(self._store_input[layer_idx]):
                     put_start_times[io_metadata.batch_io_name] = time.perf_counter()
                     ret = self._storage_interface.xds_put(
                         req_id=io_metadata.batch_io_name,
@@ -947,6 +939,7 @@ class OdKvStorageConnectorWorker:
                         storage_offset_list=io_metadata.storage_offset_list,
                         length_list=io_metadata.length_list,
                         stream_id=self._store_stream_id,
+                        end_event=end_event if batch_idx == 0 else None,
                     )
                     if ret != 0:
                         raise RuntimeError(
