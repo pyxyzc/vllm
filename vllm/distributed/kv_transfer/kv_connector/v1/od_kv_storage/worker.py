@@ -892,35 +892,28 @@ class OdKvStorageConnectorWorker:
         connector_metadata: OdKvStorageConnectorMetadata,
         put_start_times: dict[str, float],
     ) -> None:
-        best_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
-        layers_to_wait:list[int] = []
-        # if layer_idx == best_layer:
-        #     layers_to_wait.extend(list(range(0, best_layer + 1)))
-        # elif layer_idx > best_layer:
-        #     layers_to_wait.append(layer_idx)
-        
-        # op is too weak to optimize
-        layers_to_wait.append(layer_idx)
-        
-        for idx in layers_to_wait:
+        if layer_idx != len(self._store_input) - 1:
+            return
+
+        for idx, layer_batches in enumerate(self._store_input):
             failed_block_ids = []
-            for io_metadata in self._store_input[idx]:
+            for io_metadata in layer_batches:
                 ret, result_list = self._storage_interface.xds_wait(
                     io_metadata.batch_io_name,
                     io_metadata.io_num,
-                    self._store_stream_id
-                )
-                elapsed_ms = (
-                    time.perf_counter() - put_start_times[io_metadata.batch_io_name]
-                ) * 1000
-                print(
-                    f"xds_put layer={idx} io={io_metadata.batch_io_name} "
-                    f"elapsed={elapsed_ms:.3f} ms"
+                    self._store_stream_id,
                 )
                 if ret != 0:
-                    logger.error(f"put failed! io: {io_metadata.batch_io_name}, result list: {result_list}")
-                    fail_idx = [index for index, val in enumerate(result_list) if val > 0]
-                    failed_block_ids.extend([io_metadata.block_id_list[i] for i in fail_idx])
+                    logger.error(
+                        "put failed! io: %s, result list: %s",
+                        io_metadata.batch_io_name,
+                        result_list,
+                    )
+                    failed_block_ids.extend(
+                        io_metadata.block_id_list[i]
+                        for i, result in enumerate(result_list)
+                        if result > 0
+                    )
             self._handle_store_failure(idx, failed_block_ids, connector_metadata)
             req_ids = self._batch_to_req[self._batch_id]
             self._send_save_complete_layer_to_scheduler(req_ids, idx, connector_metadata)
