@@ -135,16 +135,27 @@ class XPUStorageInterface():
 
 
     #@timeit
-    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
-                storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
+    def xds_get(
+        self,
+        req_id: str | int,
+        mr_id_list: list[int],
+        block_hash_list: list[int],
+        hbm_addr_list: list[int],
+        storage_offset_list: list[int],
+        length_list: list[int],
+        stream_id: int,
+        *,
+        block_key_list: list["rdma.BlockKey"] | None = None,
+    ) -> int:
         
         '''
             同步接口, 调用2层接口
 
             INPUT:
-                req_id:                 框架request id或自定义batch id
+                req_id:                 字符串请求 ID 或预计算的整数 I/O ID
                 mr_id_list:             kvcache base地址idx list
                 block_hash_list:        待load的block key list
+                block_key_list:         NPU 可复用的预转换 BlockKey 列表
                 hbm_addr_list:          待load的block相对base地址的偏移list
                 storage_offset_list:    block 在存储侧的偏移list
                 length_list:            每一个block的长度
@@ -155,10 +166,11 @@ class XPUStorageInterface():
                 TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
         '''
 
-        id = self._str_to_int_id(req_id)
+        id = self._str_to_int_id(req_id) if isinstance(req_id, str) else req_id
 
         if self.device_type == "npu":
-            block_key_list = self.batch_get_block_key(block_hash_list)
+            if block_key_list is None:
+                block_key_list = self.batch_get_block_key(block_hash_list)
             ret = rdma.aiv_get_batch(
                 stream_id,
                 id,

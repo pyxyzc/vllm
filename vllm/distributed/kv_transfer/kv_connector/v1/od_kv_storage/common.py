@@ -228,33 +228,10 @@ class WorkerBatchIoMetadata:
     storage_offset_list:list[int]
     length_list:list[int]
     block_id_list:list[int]
+    io_id: int
     load_started_at: float | None = None
-    io_id: int | None = None
     block_key_list: list["BlockKey"] | None = None
 
-    @staticmethod
-    def from_params(
-        batch_io_name: str,
-        layer_idx:int,
-        mr_id_list:list[int],
-        block_hash_list:list[int],
-        hbm_addr_list:list[int],
-        storage_offset_list:list[int],
-        length_list:list[int],
-        block_id_list:list[int]
-    ):
-        return WorkerBatchIoMetadata(
-            batch_io_name=batch_io_name,
-            io_num=len(mr_id_list),
-            layer_idx=layer_idx,
-            mr_id_list=mr_id_list,
-            block_hash_list=block_hash_list,
-            hbm_addr_list=hbm_addr_list,
-            storage_offset_list=storage_offset_list,
-            length_list=length_list,
-            block_id_list=block_id_list
-        )
-        
 
 class EventPool:
 
