@@ -757,10 +757,24 @@ class OdKvStorageConnectorWorker:
                 # storage_offset_list
                 # length_list
                 self.prepare_xds_input(self._load_input, i, hit_hashes, hit_block_ids, "prefix_load", self._batch_id, io_seq)
-        # make store input
-        if len(store_hashes) > 0:# and self._kv_role == "kv_producer":
+        if store_hashes:
+            block_keys_by_slice = None
             for i in range(self._kv_cache_layer_num):
-                self.prepare_xds_input(self._store_input, i, store_hashes, store_block_ids, "prefix_save", self._batch_id, io_seq)
+                self.prepare_xds_input(
+                    self._store_input, i, store_hashes, store_block_ids,
+                    "prefix_save", self._batch_id, io_seq,
+                )
+                layer_input = self._store_input[-1]
+                # Each layer uses the same K/V hash order and slice boundaries.
+                if self._device_type == "npu" and block_keys_by_slice is None:
+                    block_keys_by_slice = [
+                        self._storage_interface.batch_get_block_key(io.block_hash_list)
+                        for io in layer_input
+                    ]
+                for slice_idx, io in enumerate(layer_input):
+                    io.io_id = self._storage_interface._str_to_int_id(io.batch_io_name)
+                    if block_keys_by_slice is not None:
+                        io.block_key_list = block_keys_by_slice[slice_idx]
         if len(hit_hashes) > 0:
             #logger.warning(f"the input paras for a read: {self._load_input[0]}")
             self._async_layer_load_task_queue.enqueue(self._async_submit_load_task)
@@ -898,8 +912,9 @@ class OdKvStorageConnectorWorker:
         for idx, layer_batches in enumerate(self._store_input):
             failed_block_ids = []
             for io_metadata in layer_batches:
+                assert io_metadata.io_id is not None
                 ret, result_list = self._storage_interface.xds_wait(
-                    io_metadata.batch_io_name,
+                    io_metadata.io_id,
                     io_metadata.io_num,
                     self._store_stream_id,
                 )
@@ -939,14 +954,16 @@ class OdKvStorageConnectorWorker:
                 put_start_times: dict[str, float] = {}
                 for io_metadata in self._store_input[layer_idx]:
                     put_start_times[io_metadata.batch_io_name] = time.perf_counter()
+                    assert io_metadata.io_id is not None
                     ret = self._storage_interface.xds_put(
-                        req_id=io_metadata.batch_io_name,
+                        req_id=io_metadata.io_id,
                         mr_id_list=io_metadata.mr_id_list,
                         block_hash_list=io_metadata.block_hash_list,
                         hbm_addr_list=io_metadata.hbm_addr_list,
                         storage_offset_list=io_metadata.storage_offset_list,
                         length_list=io_metadata.length_list,
                         stream_id=self._store_stream_id,
+                        block_key_list=io_metadata.block_key_list,
                     )
                     if ret != 0:
                         raise RuntimeError(

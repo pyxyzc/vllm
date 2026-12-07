@@ -11,7 +11,7 @@ from queue import Empty, Queue
 import stat
 import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import TaskQueue
@@ -23,6 +23,10 @@ from vllm.utils.network_utils import make_zmq_socket
 import zmq
 
 from vllm.logger import init_logger
+
+if TYPE_CHECKING:
+    from rdma import BlockKey
+
 logger = init_logger(__name__)
 
 
@@ -225,6 +229,8 @@ class WorkerBatchIoMetadata:
     length_list:list[int]
     block_id_list:list[int]
     load_started_at: float | None = None
+    io_id: int | None = None
+    block_key_list: list["BlockKey"] | None = None
 
     @staticmethod
     def from_params(
