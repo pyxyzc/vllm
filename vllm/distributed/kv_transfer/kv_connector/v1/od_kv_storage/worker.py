@@ -159,12 +159,10 @@ class OdKvStorageConnectorWorker:
             PdDisaggWorkerResourceTracker(self._device_type)
         )
 
-        self._load_stream = get_module().Stream()
-        self._load_stream_id = get_stream_id(self._load_stream)
+        self._prefix_io_stream = get_module().Stream()
+        self._prefix_io_stream_id = get_stream_id(self._prefix_io_stream)
         self._load_wait_stream = get_module().Stream()
         self._load_wait_stream_id = get_stream_id(self._load_wait_stream)
-        self._store_stream = get_module().Stream()
-        self._store_stream_id = get_stream_id(self._store_stream)
         self._pd_async_load_stream = [get_module().Stream() for _ in range(0, 16)]
         self._pd_async_load_stream_id = [
             get_stream_id(pd_async_load_stream)
@@ -930,7 +928,7 @@ class OdKvStorageConnectorWorker:
                     batch.slices = slices
                     batch.ready.notify_all()
 
-            with get_module().stream(self._load_stream):
+            with get_module().stream(self._prefix_io_stream):
                 for io in self._layer_xds_input(
                     slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
                 ):
@@ -941,13 +939,13 @@ class OdKvStorageConnectorWorker:
                         hbm_addr_list=io.hbm_addr_list,
                         storage_offset_list=io.storage_offset_list,
                         length_list=io.length_list,
-                        stream_id=self._load_stream_id,
+                        stream_id=self._prefix_io_stream_id,
                         block_key_list=io.block_key_list,
                     )
                     event = None
                     if self._device_type == "cuda":
                         event = get_module().Event()
-                        event.record(self._load_stream)
+                        event.record(self._prefix_io_stream)
                     with batch.ready:
                         submissions = batch.submitted[layer_idx]
                         first_ready = not submissions
@@ -1185,7 +1183,7 @@ class OdKvStorageConnectorWorker:
         for io in submitted:
             try:
                 ret, result_list = self._storage_interface.xds_wait(
-                    io.io_id, io.io_num, self._store_stream_id
+                    io.io_id, io.io_num, self._prefix_io_stream_id
                 )
             except Exception:
                 logger.exception("put wait failed! io: %s", io.batch_io_name)
@@ -1223,10 +1221,10 @@ class OdKvStorageConnectorWorker:
                     batch.block_hashes, batch.block_ids
                 )
             submitted: list[WorkerBatchIoMetadata] = []
-            with get_module().stream(self._store_stream):
+            with get_module().stream(self._prefix_io_stream):
                 try:
                     ret = acl.rt.stream_wait_event(
-                        self._store_stream.npu_stream, end_event
+                        self._prefix_io_stream.npu_stream, end_event
                     )
                     if ret != 0:
                         raise RuntimeError(f"acl.rt.stream_wait_event failed: {ret}")
@@ -1245,7 +1243,7 @@ class OdKvStorageConnectorWorker:
                             hbm_addr_list=io.hbm_addr_list,
                             storage_offset_list=io.storage_offset_list,
                             length_list=io.length_list,
-                            stream_id=self._store_stream_id,
+                            stream_id=self._prefix_io_stream_id,
                             block_key_list=io.block_key_list,
                         )
                         if ret != 0:
@@ -1316,10 +1314,11 @@ class OdKvStorageConnectorWorker:
 
         This prevents overwrites of paged KV buffer before saving done.
         """
-        self._save_queue.join()
-        self._save_batch = None
+        # Drain prefetched reads before waiting for writes on the shared stream.
         if self._load_batch is not None:
             self._drain_prefetched_loads(self._load_batch)
+        self._save_queue.join()
+        self._save_batch = None
         self._load_batch = None
 
     def get_finished(
