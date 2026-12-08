@@ -652,9 +652,7 @@ class MooncakeConnectorWorkerPlugin:
                 ready_reqs.append((d_req_id, send_meta))
             else:
                 # Otherwise (expired, very unlikely), just forget it.
-                logger.warning(
-                    "Request %s expired before sending on P side.", d_req_id
-                )
+                logger.warning("Request %s expired before sending on P side.", d_req_id)
 
         (
             src_ptrs,
@@ -705,7 +703,7 @@ class MooncakeConnectorWorkerPlugin:
             if d_req_id in err_req_set:
                 continue
 
-            if max(meta.layer_idxs[d_req_id][1]) ==  len(self.kv_caches_base_addr) - 1:
+            if max(meta.layer_idxs[d_req_id][1]) == len(self.kv_caches_base_addr) - 1:
                 send_meta.sent += 1
             if (
                 send_meta.sent == send_meta.need_send
@@ -805,21 +803,35 @@ class MooncakeConnectorWorkerPlugin:
             if not local_block_ids:
                 continue
 
-            for layer_idx, (local_region, remote_region) in enumerate(zip(local_regions, remote_regions)):
+            for layer_idx, (local_region, remote_region) in enumerate(
+                zip(local_regions, remote_regions)
+            ):
                 if layer_idx not in agent_meta.layer_idxs[d_req_id][1]:
                     continue
 
-                need_send_block_idxs = send_meta.layerwise_actual_transfer_block_idxs.get(layer_idx, [])
+                need_send_block_idxs = (
+                    send_meta.layerwise_actual_transfer_block_idxs.get(layer_idx, [])
+                )
                 block_len = len(local_block_ids)
 
                 if len(need_send_block_idxs) == 0:
                     continue
 
-                need_send_local_block_ids = [local_block_ids[idx] for idx in need_send_block_idxs if -block_len <= idx < block_len]
-                need_send_remote_block_ids = [remote_block_ids[idx] for idx in need_send_block_idxs if -block_len <= idx < block_len]
+                need_send_local_block_ids = [
+                    local_block_ids[idx]
+                    for idx in need_send_block_idxs
+                    if -block_len <= idx < block_len
+                ]
+                need_send_remote_block_ids = [
+                    remote_block_ids[idx]
+                    for idx in need_send_block_idxs
+                    if -block_len <= idx < block_len
+                ]
                 # Group by indices
-                group_local_block_ids, group_remote_block_ids = group_concurrent_contiguous(
-                    need_send_local_block_ids, need_send_remote_block_ids
+                group_local_block_ids, group_remote_block_ids = (
+                    group_concurrent_contiguous(
+                        need_send_local_block_ids, need_send_remote_block_ids
+                    )
                 )
 
                 should_transfer, src_region_offset, dst_region_offset, transfer_len = (
@@ -1010,7 +1022,6 @@ class MooncakeConnectorWorkerPlugin:
         )
         ready_event.wait()  # Wait for listener ZMQ socket to be ready.
 
-
     async def receive_kv_from_single_worker(
         self,
         worker_addr: str,
@@ -1084,7 +1095,7 @@ class MooncakeConnectorWorkerPlugin:
             pull_meta.pull_tasks_count -= 1
             if pull_meta.pull_tasks_count == 0:
                 # 这里没必要了，在外层的finish recving加就行
-                #self.finished_recving_reqs.add(pull_meta.d_req_id)
+                # self.finished_recving_reqs.add(pull_meta.d_req_id)
                 pass
 
         if ok_reqs:
@@ -1179,7 +1190,7 @@ class MooncakeConnectorWorkerPlugin:
                 )
             else:
                 self.receive_kv(remote_engine_id, pull_metas)
-    
+
     def start_load_kv(self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]):
         if not self.is_kv_producer and reqs_to_recv:
             future = asyncio.run_coroutine_threadsafe(
@@ -1197,7 +1208,6 @@ class MooncakeConnectorWorkerPlugin:
         #     asyncio.run_coroutine_threadsafe(
         #         self.record_send_reqs(metadata), self.sender_loop
         #     )
-
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
@@ -1245,7 +1255,6 @@ class MooncakeConnectorWorkerPlugin:
             cache.data_ptr(),
         )
 
-
     # called when need to update
     def update_need_send(self, req_id, block_ids, layer_idx, error_block_idxs):
         if req_id not in self.reqs_need_send.keys():
@@ -1258,8 +1267,10 @@ class MooncakeConnectorWorkerPlugin:
             )
         if self.reqs_need_send[req_id].p_req_id == "":
             self.reqs_need_send[req_id].p_req_id = req_id
-            self.reqs_need_send[req_id].local_block_ids=[block_ids]
-        self.reqs_need_send[req_id].layerwise_actual_transfer_block_idxs[layer_idx] = error_block_idxs
+            self.reqs_need_send[req_id].local_block_ids = [block_ids]
+        self.reqs_need_send[req_id].layerwise_actual_transfer_block_idxs[layer_idx] = (
+            error_block_idxs
+        )
 
 
 def group_concurrent_contiguous(

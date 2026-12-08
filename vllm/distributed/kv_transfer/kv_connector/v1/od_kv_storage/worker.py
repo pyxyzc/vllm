@@ -106,7 +106,6 @@ class _PrefixSaveBatch:
 
 
 class OdKvStorageConnectorWorker:
-
     def __init__(self, vllm_config: VllmConfig, engine_id: str):
         self._vllm_config: VllmConfig = vllm_config
         self._engine_id: str = engine_id
@@ -119,14 +118,19 @@ class OdKvStorageConnectorWorker:
         self._tp_size: int = self._vllm_config.parallel_config.tensor_parallel_size
         self._pp_size: int = self._vllm_config.parallel_config.pipeline_parallel_size
         self._dp_rank: int = self._vllm_config.parallel_config.data_parallel_rank
-        
+
         # pp related
         hf_text_config = self._vllm_config.model_config.hf_text_config
-        self._total_num_hidden_layers: int = getattr(hf_text_config, "num_nextn_predict_layers", 0)
+        self._total_num_hidden_layers: int = getattr(
+            hf_text_config, "num_nextn_predict_layers", 0
+        )
         if self._total_num_hidden_layers == 0:
-            self._total_num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", 0)
-        self._start_layer, self._end_layer = get_pp_indices(self._total_num_hidden_layers, self._pp_rank, self._pp_size)
-        
+            self._total_num_hidden_layers = getattr(
+                hf_text_config, "num_hidden_layers", 0
+            )
+        self._start_layer, self._end_layer = get_pp_indices(
+            self._total_num_hidden_layers, self._pp_rank, self._pp_size
+        )
 
         # jyf add
         self._kv_cache: dict[str, torch.Tensor] = {}
@@ -143,7 +147,7 @@ class OdKvStorageConnectorWorker:
             self._device_type = "npu"
         else:
             self._device_type = "cpu"
-        
+
         self._use_mla: bool = self._vllm_config.model_config.use_mla
 
         # task queue to wait layer save
@@ -151,7 +155,9 @@ class OdKvStorageConnectorWorker:
         self._save_queue.start_worker()
 
         # pd related
-        self._recv_pd_resource_tracker: PdDisaggWorkerResourceTracker = PdDisaggWorkerResourceTracker(self._device_type)
+        self._recv_pd_resource_tracker: PdDisaggWorkerResourceTracker = (
+            PdDisaggWorkerResourceTracker(self._device_type)
+        )
 
         self._load_stream = get_module().Stream()
         self._load_stream_id = get_stream_id(self._load_stream)
@@ -160,14 +166,18 @@ class OdKvStorageConnectorWorker:
         self._store_stream = get_module().Stream()
         self._store_stream_id = get_stream_id(self._store_stream)
         self._pd_async_load_stream = [get_module().Stream() for _ in range(0, 16)]
-        self._pd_async_load_stream_id = [get_stream_id(pd_async_load_stream) \
-            for pd_async_load_stream in self._pd_async_load_stream]
+        self._pd_async_load_stream_id = [
+            get_stream_id(pd_async_load_stream)
+            for pd_async_load_stream in self._pd_async_load_stream
+        ]
         self._pd_async_load_stream_prev: int = 0
 
         self._io_seq: int = 0
 
         # storage interface to IO with storage
-        self._storage_interface: XPUStorageInterface = XPUStorageInterface(self._device_type, self._vllm_config)
+        self._storage_interface: XPUStorageInterface = XPUStorageInterface(
+            self._device_type, self._vllm_config
+        )
         # a block's size for IO
         self._physical_key_block_size: int = 0
         self._physical_val_block_size: int = 0
@@ -181,26 +191,51 @@ class OdKvStorageConnectorWorker:
         self._raw_shm: SharedMemory
         self._shared_memory: memoryview
         self._raw_shm, self._shared_memory = get_shared_mem_resources(
-            SHM_NAME, self._vllm_config.parallel_config.tensor_parallel_size * 8, self._vllm_config.kv_transfer_config.engine_id) # 8 is for int64
+            SHM_NAME,
+            self._vllm_config.parallel_config.tensor_parallel_size * 8,
+            self._vllm_config.kv_transfer_config.engine_id,
+        )  # 8 is for int64
 
-        self._scheduler_host: str = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_host", "localhost")
-        self._scheduler_port: int = vllm_config.kv_transfer_config.get_from_extra_config("scheduler_port", 64127)
+        self._scheduler_host: str = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "scheduler_host", "localhost"
+            )
+        )
+        self._scheduler_port: int = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "scheduler_port", 64127
+            )
+        )
         get_event_pipe(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id)
-        self._early_reqponse_write_event_fd: int = os.open(PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id, os.O_RDWR | os.O_NONBLOCK)
-        
+        self._early_reqponse_write_event_fd: int = os.open(
+            PIPE_PATH + self._vllm_config.kv_transfer_config.engine_id,
+            os.O_RDWR | os.O_NONBLOCK,
+        )
+
         # listen same rank layer request
-        self._pd_listen_host: str = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_host", "localhost")
-        self._pd_listen_port: int = self._vllm_config.kv_transfer_config.get_from_extra_config("pd_listen_port", 42343)
+        self._pd_listen_host: str = (
+            self._vllm_config.kv_transfer_config.get_from_extra_config(
+                "pd_listen_host", "localhost"
+            )
+        )
+        self._pd_listen_port: int = (
+            self._vllm_config.kv_transfer_config.get_from_extra_config(
+                "pd_listen_port", 42343
+            )
+        )
         ready_event: threading.Event = threading.Event()
         self._decode_layer_request_listener_t: threading.Thread = threading.Thread(
             target=self._decode_layer_request_listener,
             args=(ready_event,),
             daemon=True,
-            name="decode_layer_request_listener")
+            name="decode_layer_request_listener",
+        )
         self._decode_layer_request_listener_t.start()
         ready_event.wait()  # Wait for listener ZMQ socket to be ready.
 
-        self._req_complete_layer_num: dict[str, int] = collections.defaultdict(int) # str, int
+        self._req_complete_layer_num: dict[str, int] = collections.defaultdict(
+            int
+        )  # str, int
         self._req_send_finish_set: set[str] = set()
 
         # for async layer load
@@ -212,24 +247,37 @@ class OdKvStorageConnectorWorker:
 
         # load failure tracker
         self._load_failure_block_ids: set[int] = set()
-        self._store_failure_block_ids: dict[str, dict[int, list[int]]] = collections.defaultdict(lambda: collections.defaultdict(list))
+        self._store_failure_block_ids: dict[str, dict[int, list[int]]] = (
+            collections.defaultdict(lambda: collections.defaultdict(list))
+        )
 
         # mooncake escape
-        self._enable_failure_escape: bool = self._vllm_config.kv_transfer_config.get_from_extra_config("enable_failure_escape", True)
+        self._enable_failure_escape: bool = (
+            self._vllm_config.kv_transfer_config.get_from_extra_config(
+                "enable_failure_escape", True
+            )
+        )
         if self._enable_failure_escape:
-            self._mooncake_plugin: MooncakeConnectorWorkerPlugin = MooncakeConnectorWorkerPlugin(self._vllm_config, self._engine_id)
-
+            self._mooncake_plugin: MooncakeConnectorWorkerPlugin = (
+                MooncakeConnectorWorkerPlugin(self._vllm_config, self._engine_id)
+            )
 
     def _decode_layer_request_listener(self, ready_event: threading.Event):
         """Background thread for getting new Mooncake handshakes."""
 
         host: str = self._pd_listen_host
-        port: int = self._pd_listen_port + self._dp_rank * self._pp_size * self._tp_size + self._pp_rank * self._tp_size + self._tp_rank
+        port: int = (
+            self._pd_listen_port
+            + self._dp_rank * self._pp_size * self._tp_size
+            + self._pp_rank * self._tp_size
+            + self._tp_rank
+        )
 
         # Listen for new requests decode for layer update.
         path = make_zmq_path("tcp", host, port)
         logger.info(
-            f"{self._tp_rank=}, {self._pp_rank=}, {self._dp_rank=}, decode request starting listening on path: {path}")
+            f"{self._tp_rank=}, {self._pp_rank=}, {self._dp_rank=}, decode request starting listening on path: {path}"
+        )
 
         with zmq_ctx(zmq.ROUTER, path) as sock:
             ready_event.set()
@@ -239,28 +287,43 @@ class OdKvStorageConnectorWorker:
 
                 new_layers = []
                 failed_block_ids = []
-                for transfer_id, complete_layer_num in zip(packet.transfer_id, packet.layer_id):
+                for transfer_id, complete_layer_num in zip(
+                    packet.transfer_id, packet.layer_id
+                ):
                     full_layer_num = self._end_layer
-                    new_layer_num = self._req_complete_layer_num.get(transfer_id, full_layer_num - 1) + 1
+                    new_layer_num = (
+                        self._req_complete_layer_num.get(
+                            transfer_id, full_layer_num - 1
+                        )
+                        + 1
+                    )
                     # if new_layer_num == self._kv_cache_layer_num:
                     #     self._req_complete_layer_num.pop(req_id, None)
                     new_layers.append(new_layer_num)
-                    layer_failed_block_idxs = [self._store_failure_block_ids[transfer_id][layer_idx] 
-                        for layer_idx in range(complete_layer_num, new_layer_num)]
+                    layer_failed_block_idxs = [
+                        self._store_failure_block_ids[transfer_id][layer_idx]
+                        for layer_idx in range(complete_layer_num, new_layer_num)
+                    ]
                     failed_block_ids.append(layer_failed_block_idxs)
-                    
+
                     # del
                     if new_layer_num == self._end_layer:
                         self._store_failure_block_ids.pop(transfer_id, None)
                         self._req_send_finish_set.add(transfer_id)
 
-                reponse_packet = PdDisaggResponse(packet.req_id, packet.transfer_id, layer_id=new_layers, store_failed_block_idxs=failed_block_ids)
+                reponse_packet = PdDisaggResponse(
+                    packet.req_id,
+                    packet.transfer_id,
+                    layer_id=new_layers,
+                    store_failed_block_idxs=failed_block_ids,
+                )
                 sock.send_multipart((identity, b"", reponse_packet.to_bytes()))
 
                 # del send finish
-                logger.info(f"rank {self._tp_rank} req {packet.req_id} send back layer num {new_layers}")
+                logger.info(
+                    f"rank {self._tp_rank} req {packet.req_id} send back layer num {new_layers}"
+                )
 
-    
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """
         Initialize with the KV caches. Useful for pre-registering the
@@ -287,31 +350,61 @@ class OdKvStorageConnectorWorker:
             if self._use_mla and self._device_type == "cuda":
                 # gpu mla has no value
                 kv_cache_addrs.append(self._kv_cache_list[i].data_ptr())
-                kv_cache_lens.append(self._kv_cache_list[i].element_size() * self._kv_cache_list[i].nelement())
+                kv_cache_lens.append(
+                    self._kv_cache_list[i].element_size()
+                    * self._kv_cache_list[i].nelement()
+                )
             else:
                 # key
                 kv_cache_addrs.append(self._kv_cache_list[i][0].data_ptr())
-                kv_cache_lens.append(self._kv_cache_list[i][0].element_size() * self._kv_cache_list[i][0].nelement())
+                kv_cache_lens.append(
+                    self._kv_cache_list[i][0].element_size()
+                    * self._kv_cache_list[i][0].nelement()
+                )
                 # value
                 kv_cache_addrs.append(self._kv_cache_list[i][1].data_ptr())
-                kv_cache_lens.append(self._kv_cache_list[i][1].element_size() * self._kv_cache_list[i][1].nelement())
+                kv_cache_lens.append(
+                    self._kv_cache_list[i][1].element_size()
+                    * self._kv_cache_list[i][1].nelement()
+                )
 
         self._storage_interface.xds_init(kv_cache_addrs, kv_cache_lens)
         if self._use_mla and self._device_type == "cuda":
-            self._physical_key_block_size = self._kv_cache_list[0][0].element_size() * self._kv_cache_list[0][0].nelement()
+            self._physical_key_block_size = (
+                self._kv_cache_list[0][0].element_size()
+                * self._kv_cache_list[0][0].nelement()
+            )
             self._physical_val_block_size = 0
             self._block_one_layer_len = self._physical_key_block_size
             self._storage_block_one_layer_len = self._block_one_layer_len
         elif self._use_mla and self._device_type == "npu":
-            self._physical_key_block_size = self._kv_cache_list[0][0][0].element_size() * self._kv_cache_list[0][0][0].nelement()
-            self._physical_val_block_size = self._kv_cache_list[0][1][0].element_size() * self._kv_cache_list[0][1][0].nelement()
-            self._block_one_layer_len = self._physical_key_block_size + self._physical_val_block_size
+            self._physical_key_block_size = (
+                self._kv_cache_list[0][0][0].element_size()
+                * self._kv_cache_list[0][0][0].nelement()
+            )
+            self._physical_val_block_size = (
+                self._kv_cache_list[0][1][0].element_size()
+                * self._kv_cache_list[0][1][0].nelement()
+            )
+            self._block_one_layer_len = (
+                self._physical_key_block_size + self._physical_val_block_size
+            )
             self._storage_block_one_layer_len = self._block_one_layer_len
         else:
-            self._physical_key_block_size = self._kv_cache_list[0][0][0].element_size() * self._kv_cache_list[0][0][0].nelement()
-            self._physical_val_block_size = self._kv_cache_list[0][1][0].element_size() * self._kv_cache_list[0][1][0].nelement()
-            self._block_one_layer_len = self._physical_key_block_size + self._physical_val_block_size
-            self._storage_block_one_layer_len = self._block_one_layer_len * get_tensor_model_parallel_world_size()
+            self._physical_key_block_size = (
+                self._kv_cache_list[0][0][0].element_size()
+                * self._kv_cache_list[0][0][0].nelement()
+            )
+            self._physical_val_block_size = (
+                self._kv_cache_list[0][1][0].element_size()
+                * self._kv_cache_list[0][1][0].nelement()
+            )
+            self._block_one_layer_len = (
+                self._physical_key_block_size + self._physical_val_block_size
+            )
+            self._storage_block_one_layer_len = (
+                self._block_one_layer_len * get_tensor_model_parallel_world_size()
+            )
         self._init_xds_layout()
 
         if self._enable_failure_escape:
@@ -323,25 +416,29 @@ class OdKvStorageConnectorWorker:
                     copnverted_kv_caches[layer_name] = layer_cache
             self._mooncake_plugin.register_kv_caches(copnverted_kv_caches)
 
-        logger.warning(f"{self._physical_key_block_size=} {self._physical_val_block_size=}, {self._block_one_layer_len=}")
+        logger.warning(
+            f"{self._physical_key_block_size=} {self._physical_val_block_size=}, {self._block_one_layer_len=}"
+        )
         logger.warning("end init kv cache")
 
         return
 
     def _read_blocks_wait_task(
-        self,
-        io_metadata_list: list[WorkerBatchIoMetadata],
-        stream_idx: int
+        self, io_metadata_list: list[WorkerBatchIoMetadata], stream_idx: int
     ) -> None:
         for io_metadata in io_metadata_list:
-            ret, result_list = self._storage_interface.xds_wait(io_metadata.io_id,
-                io_metadata.io_num, self._pd_async_load_stream_id[stream_idx])
+            ret, result_list = self._storage_interface.xds_wait(
+                io_metadata.io_id,
+                io_metadata.io_num,
+                self._pd_async_load_stream_id[stream_idx],
+            )
             if ret != 0:
-                logger.error(f"async read failed! io: {io_metadata.batch_io_name}, result_list: {result_list}")
+                logger.error(
+                    f"async read failed! io: {io_metadata.batch_io_name}, result_list: {result_list}"
+                )
                 fail_idx = [index for index, val in enumerate(result_list) if val > 0]
                 failed_block_ids = [io_metadata.block_id_list[i] for i in fail_idx]
                 self._load_failure_block_ids.update(failed_block_ids)
-
 
     def _read_blocks(
         self,
@@ -357,18 +454,25 @@ class OdKvStorageConnectorWorker:
         req_batch_ids: dict[str, int] = {}
 
         for request_id, meta in metas:
-            req_batch_ids[request_id] = self._storage_interface._str_to_int_id(request_id)
-            if request_id not in self._recv_pd_resource_tracker.request_resources.keys():
-                self._recv_pd_resource_tracker.request_resources[request_id] = PdDisaggWorkerReqResource(
-                    block_ids=meta.local_block_ids,
-                    block_hashes=meta.remote_block_hashes,
-                    local_complete_layer_num=self._start_layer,
-                    #remote_complete_layer_num=meta.remote_complete_layer_num,
-                    remote_complete_layer_num=self._start_layer, # we make this to let worker get newest prefill result
-                    layer_failed_block_idx=[],
-                    reported=False,
-                    transfer_id=meta.transfer_id,
-                    remote_bootstrap_addr=meta.remote_bootstrap_addr
+            req_batch_ids[request_id] = self._storage_interface._str_to_int_id(
+                request_id
+            )
+            if (
+                request_id
+                not in self._recv_pd_resource_tracker.request_resources.keys()
+            ):
+                self._recv_pd_resource_tracker.request_resources[request_id] = (
+                    PdDisaggWorkerReqResource(
+                        block_ids=meta.local_block_ids,
+                        block_hashes=meta.remote_block_hashes,
+                        local_complete_layer_num=self._start_layer,
+                        # remote_complete_layer_num=meta.remote_complete_layer_num,
+                        remote_complete_layer_num=self._start_layer,  # we make this to let worker get newest prefill result
+                        layer_failed_block_idx=[],
+                        reported=False,
+                        transfer_id=meta.transfer_id,
+                        remote_bootstrap_addr=meta.remote_bootstrap_addr,
+                    )
                 )
             req_id_set.add(request_id)
 
@@ -376,12 +480,16 @@ class OdKvStorageConnectorWorker:
             for request_id in req_id_set:
                 logger.info(
                     "[OD] pull start io_seq=%s path=%s req_id=%s batch_id=%s",
-                    io_seq, path, request_id, req_batch_ids[request_id])
+                    io_seq,
+                    path,
+                    request_id,
+                    req_batch_ids[request_id],
+                )
 
         # TODO: retry
         # single_retry_deley_time = 0.001
         # retry_stat = collections.defaultdict(lambda: (0, 0, 0)) # retry_times, last_retried, previopus_layer
-        
+
         with get_module().stream(self._pd_async_load_stream[stream_idx]):
             while req_id_set:
                 requests_read_new_layer = []
@@ -389,20 +497,41 @@ class OdKvStorageConnectorWorker:
                 requests_transfer_layer = dict()
 
                 for request_id in req_id_set:
-                    req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
+                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
+                        request_id, None
+                    )
                     if req_resource is None:
                         # double check for abnormal
                         # in past versions the cycle begins with "for request_id, meta in metas:"
                         # when request in metas are in different states, req_resource can be removed and visited again.
                         continue
-                    if req_resource.local_complete_layer_num != req_resource.remote_complete_layer_num:
+                    if (
+                        req_resource.local_complete_layer_num
+                        != req_resource.remote_complete_layer_num
+                    ):
                         requests_read_new_layer.append(request_id)
-                        requests_transfer_layer[request_id] = list(range(req_resource.local_complete_layer_num, req_resource.remote_complete_layer_num))
-                    for idx in range(req_resource.local_complete_layer_num, req_resource.remote_complete_layer_num):
+                        requests_transfer_layer[request_id] = list(
+                            range(
+                                req_resource.local_complete_layer_num,
+                                req_resource.remote_complete_layer_num,
+                            )
+                        )
+                    for idx in range(
+                        req_resource.local_complete_layer_num,
+                        req_resource.remote_complete_layer_num,
+                    ):
                         length = len(req_resource.block_hashes)
                         failed_idxs = req_resource.layer_failed_block_idx[idx]
-                        filtered_block_hashes = [req_resource.block_hashes[i] for i in range(0, length) if i - length not in failed_idxs]
-                        filtered_block_ids = [req_resource.block_ids[i] for i in range(0, length) if i - length not in failed_idxs]
+                        filtered_block_hashes = [
+                            req_resource.block_hashes[i]
+                            for i in range(0, length)
+                            if i - length not in failed_idxs
+                        ]
+                        filtered_block_ids = [
+                            req_resource.block_ids[i]
+                            for i in range(0, length)
+                            if i - length not in failed_idxs
+                        ]
                         slices = self.prepare_xds_input(
                             filtered_block_hashes,
                             filtered_block_ids,
@@ -437,7 +566,7 @@ class OdKvStorageConnectorWorker:
                         future = Future()
                         wait_queue.put(([io_metadata], future))
                         wait_futures.append(future)
-                    
+
                     # here we plugin mooncake transfer
                     if self._enable_failure_escape:
                         engine_id = metas[0][1].remote_engine_id
@@ -445,26 +574,32 @@ class OdKvStorageConnectorWorker:
                         for request_id in req_id_set:
                             if request_id not in requests_transfer_layer.keys():
                                 continue
-                            req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
+                            req_resource = (
+                                self._recv_pd_resource_tracker.request_resources.get(
+                                    request_id, None
+                                )
+                            )
                             pull_req_meta_dict[request_id] = PullReqMeta(
                                 d_req_id=request_id,
                                 transfer_id=req_resource.transfer_id,
                                 local_block_ids=[req_resource.block_ids],
                                 remote_engine_id=engine_id,
                                 remote_bootstrap_addr=req_resource.remote_bootstrap_addr,
-                                layer_idxs=requests_transfer_layer[request_id]
+                                layer_idxs=requests_transfer_layer[request_id],
                             )
                         if len(pull_req_meta_dict) > 0:
-                            self._mooncake_plugin.start_load_kv({engine_id: pull_req_meta_dict})
+                            self._mooncake_plugin.start_load_kv(
+                                {engine_id: pull_req_meta_dict}
+                            )
                 except Exception as exc:
                     submit_error = exc
-                
-                # submit wait task 
-                
+
+                # submit wait task
+
                 # logger.info(f"rank {self._tp_rank} start wait read")
                 # self._read_blocks_wait_task(input_param_arr_flatten, stream_idx)
                 # logger.info(f"rank {self._tp_rank} end wait read")
-                
+
                 # OD_DEBUG
                 # 提交阶段结束后，才等待本轮全部结果。
                 # 某个 Future 抛异常时，也继续收集其他已入队 batch 的结果。
@@ -482,11 +617,21 @@ class OdKvStorageConnectorWorker:
                     raise submit_error
                 if wait_errors:
                     raise wait_errors[0]
-                
+
                 for request_id in requests_read_new_layer:
-                    self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num = \
-                        self._recv_pd_resource_tracker.request_resources[request_id].remote_complete_layer_num
-                    if self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num == self._end_layer:
+                    self._recv_pd_resource_tracker.request_resources[
+                        request_id
+                    ].local_complete_layer_num = (
+                        self._recv_pd_resource_tracker.request_resources[
+                            request_id
+                        ].remote_complete_layer_num
+                    )
+                    if (
+                        self._recv_pd_resource_tracker.request_resources[
+                            request_id
+                        ].local_complete_layer_num
+                        == self._end_layer
+                    ):
                         req_id_set.remove(request_id)
 
                 # send request to prefill
@@ -496,30 +641,50 @@ class OdKvStorageConnectorWorker:
                 for request_id in req_id_set:
                     # TODO: retry
                     # if self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num == retry_stat[request_id][2]:
-                    #     # case: last == this, retry involved 
+                    #     # case: last == this, retry involved
                     #     if time.perf_counter() - retry_stat[request_id][1] <= single_retry_deley_time * retry_stat[request_id][0]:
                     #         # not ready for query
                     #         continue
-                    req_resource = self._recv_pd_resource_tracker.request_resources.get(request_id, None)
+                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
+                        request_id, None
+                    )
                     query_req_ids.append(request_id)
                     query_transfer_ids.append(req_resource.transfer_id)
-                    query_layer_nums.append(self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num)
+                    query_layer_nums.append(
+                        self._recv_pd_resource_tracker.request_resources[
+                            request_id
+                        ].local_complete_layer_num
+                    )
 
                 with zmq_ctx(zmq.REQ, path) as sock:
-                    request = PdDisaggRequest(req_id=query_req_ids, transfer_id=query_transfer_ids, layer_id=query_layer_nums)
+                    request = PdDisaggRequest(
+                        req_id=query_req_ids,
+                        transfer_id=query_transfer_ids,
+                        layer_id=query_layer_nums,
+                    )
                     pay_load = request.to_bytes()
                     sock.send(pay_load)
                     if self._tp_rank == 0:
-                        logger.info(f"[OD] rank {self._tp_rank} reqs {query_req_ids} send query")
+                        logger.info(
+                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} send query"
+                        )
                     resp_data = sock.recv()
                     response = PdDisaggResponse.from_bytes(resp_data)
                     if self._tp_rank == 0:
-                        logger.info(f"[OD] rank {self._tp_rank} reqs {query_req_ids} get result {response.layer_id}")
+                        logger.info(
+                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} get result {response.layer_id}"
+                        )
 
                     for idx in range(0, len(response.req_id)):
-                        self._recv_pd_resource_tracker.request_resources[response.req_id[idx]].remote_complete_layer_num = response.layer_id[idx]
-                        self._recv_pd_resource_tracker.request_resources[response.req_id[idx]].layer_failed_block_idx.extend(response.store_failed_block_idxs[idx])
-                        
+                        self._recv_pd_resource_tracker.request_resources[
+                            response.req_id[idx]
+                        ].remote_complete_layer_num = response.layer_id[idx]
+                        self._recv_pd_resource_tracker.request_resources[
+                            response.req_id[idx]
+                        ].layer_failed_block_idx.extend(
+                            response.store_failed_block_idxs[idx]
+                        )
+
                         # TODO: retry
                         # # update retry
                         # if retry_stat[idx][2] == response.layer_id[idx]:
@@ -533,16 +698,21 @@ class OdKvStorageConnectorWorker:
             if self._tp_rank == 0:
                 logger.info(f"[OD] {path} finish recving")
 
-    
     def group_kv_pull(self, metadata: OdKvStorageConnectorMetadata):
         kv_pulls = collections.defaultdict(list)
         tp_rank = self._tp_rank
         for req_id, meta in metadata.pd_disagg_request_meta.items():
             # logger.debug(
-                # "start_load_kv for request %s from remote engine. "
-                # "Num local_block_ids: %s.", req_id, len(meta.local_block_ids))
-            path = make_zmq_path("tcp", meta.remote_host,
-                meta.remote_port + self._dp_rank * self._pp_size * self._tp_size + self._pp_rank * self._tp_size + self._tp_rank)
+            # "start_load_kv for request %s from remote engine. "
+            # "Num local_block_ids: %s.", req_id, len(meta.local_block_ids))
+            path = make_zmq_path(
+                "tcp",
+                meta.remote_host,
+                meta.remote_port
+                + self._dp_rank * self._pp_size * self._tp_size
+                + self._pp_rank * self._tp_size
+                + self._tp_rank,
+            )
             kv_pulls[path].append((req_id, meta))
 
         return kv_pulls
@@ -587,9 +757,7 @@ class OdKvStorageConnectorWorker:
             try:
                 ret = acl.rt.set_context(context)
                 if ret != 0:
-                    raise RuntimeError(
-                        f"set send thread ACL context failed: ret={ret}"
-                    )
+                    raise RuntimeError(f"set send thread ACL context failed: ret={ret}")
 
                 self._read_blocks(path, metas, stream_idx, wait_queue, io_seq)
             finally:
@@ -618,9 +786,9 @@ class OdKvStorageConnectorWorker:
             except Exception:
                 wait_queue.put(None)
                 raise
-            self._pd_async_load_stream_prev = (
-                stream_idx + 1
-            ) % len(self._pd_async_load_stream)
+            self._pd_async_load_stream_prev = (stream_idx + 1) % len(
+                self._pd_async_load_stream
+            )
 
     def _init_xds_layout(self) -> None:
         """Cache fragment sizes and storage offsets after KV registration."""
@@ -935,9 +1103,12 @@ class OdKvStorageConnectorWorker:
             except Exception:
                 logger.exception("Failed to finish prefix load for layer %s", layer_idx)
 
-    def _send_save_complete_layer_to_scheduler(self, req_ids: list[str], layer_idx: int,
-        connector_metadata: OdKvStorageConnectorMetadata):
-
+    def _send_save_complete_layer_to_scheduler(
+        self,
+        req_ids: list[str],
+        layer_idx: int,
+        connector_metadata: OdKvStorageConnectorMetadata,
+    ):
         # logger.warning(f"income layer completion: req_id {req_ids}, layer_num {layer_idx}")
 
         self._shared_memory[self._tp_rank] = layer_idx
@@ -948,7 +1119,7 @@ class OdKvStorageConnectorWorker:
             if connector_metadata.request_meta[req_id].is_last_chunk:
                 need_send = True
                 break
-        
+
         if not need_send:
             return
 
@@ -956,10 +1127,14 @@ class OdKvStorageConnectorWorker:
             for req_id in req_ids:
                 self._req_complete_layer_num[req_id] = layer_idx
 
-        if self._kv_role == "kv_producer" and layer_idx == int(self._total_num_hidden_layers * G_BEST_LAYER_RATE):
+        if self._kv_role == "kv_producer" and layer_idx == int(
+            self._total_num_hidden_layers * G_BEST_LAYER_RATE
+        ):
             # to adjust pp, pipe is not a proper choice
             # os.write(self._early_reqponse_write_event_fd, b'\x01')
-            path = make_zmq_path("tcp", self._scheduler_host, self._scheduler_port + self._dp_rank)
+            path = make_zmq_path(
+                "tcp", self._scheduler_host, self._scheduler_port + self._dp_rank
+            )
             logger.warning(
                 f"income early response layer completion: req_id {req_ids}, layer_idx {layer_idx}, "
                 f"send to {path}"
@@ -969,12 +1144,11 @@ class OdKvStorageConnectorWorker:
                 pay_load = b"done"
                 sock.send_multipart([b"", pay_load])
 
-    
     def _handle_store_failure(
         self,
         layer_idx: int,
         failed_block_ids: list[int],
-        connector_metadata: OdKvStorageConnectorMetadata,  
+        connector_metadata: OdKvStorageConnectorMetadata,
     ) -> None:
         if self._kv_role != "kv_producer":
             return
@@ -989,11 +1163,16 @@ class OdKvStorageConnectorWorker:
             block_id_len = len(req_meta.full_block_ids[0])
             for idx, block_id in enumerate(req_meta.full_block_ids[1]):
                 if block_id in failed_block_id_set:
-                    self._store_failure_block_ids[req_id][layer_idx].append(idx - block_id_len)
+                    self._store_failure_block_ids[req_id][layer_idx].append(
+                        idx - block_id_len
+                    )
             if self._enable_failure_escape:
-                self._mooncake_plugin.update_need_send(req_id,
-                    req_meta.full_block_ids[1], layer_idx, self._store_failure_block_ids[req_id][layer_idx])
-
+                self._mooncake_plugin.update_need_send(
+                    req_id,
+                    req_meta.full_block_ids[1],
+                    layer_idx,
+                    self._store_failure_block_ids[req_id][layer_idx],
+                )
 
     def _wait_for_store_layer(
         self,
@@ -1031,7 +1210,6 @@ class OdKvStorageConnectorWorker:
         self._send_save_complete_layer_to_scheduler(
             batch.req_ids, layer_idx, batch.connector_metadata
         )
-
 
     def _sync_and_submit_save(
         self,
@@ -1083,18 +1261,24 @@ class OdKvStorageConnectorWorker:
             if destroy_ret != 0:
                 logger.error(
                     "acl.rt.destroy_event failed: event=%s, ret=%s",
-                    end_event, destroy_ret
+                    end_event,
+                    destroy_ret,
                 )
 
-
-    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-                      attn_metadata: "AttentionMetadata", connector_metadata: OdKvStorageConnectorMetadata, **kwargs) -> None:
-        """Start saving the KV cache of the layer from vLLM's paged buffer 
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: "AttentionMetadata",
+        connector_metadata: OdKvStorageConnectorMetadata,
+        **kwargs,
+    ) -> None:
+        """Start saving the KV cache of the layer from vLLM's paged buffer
         to the connector.
 
         Args:
             layer_name (str): the name of the layer.
-            kv_layer (torch.Tensor): the paged KV buffer of the current 
+            kv_layer (torch.Tensor): the paged KV buffer of the current
                 layer in vLLM.
             attn_metadata (AttentionMetadata): the attention metadata.
             **kwargs: additional arguments for the save operation.
@@ -1124,7 +1308,6 @@ class OdKvStorageConnectorWorker:
             self._sync_and_submit_save, end_event, layer_idx, batch
         )
 
-
     def wait_for_save(self):
         """
         Block until all the save operations is done. This is called
@@ -1138,7 +1321,6 @@ class OdKvStorageConnectorWorker:
         if self._load_batch is not None:
             self._drain_prefetched_loads(self._load_batch)
         self._load_batch = None
-
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -1158,14 +1340,20 @@ class OdKvStorageConnectorWorker:
         # in OdKvStorageConnector we only process done recv, as data is in storage
         done_recving = set()
         recv_to_del = []
-        #logger.error(f"rank {self._tp_rank} {self._recv_pd_resource_tracker.request_resources}")
-        for req_id, req_resource in self._recv_pd_resource_tracker.request_resources.items():
-            if req_resource.local_complete_layer_num == self._end_layer and req_resource.reported == False:
+        # logger.error(f"rank {self._tp_rank} {self._recv_pd_resource_tracker.request_resources}")
+        for (
+            req_id,
+            req_resource,
+        ) in self._recv_pd_resource_tracker.request_resources.items():
+            if (
+                req_resource.local_complete_layer_num == self._end_layer
+                and req_resource.reported == False
+            ):
                 done_recving.add(req_id)
                 req_resource.reported = True
                 if req_resource.remote_complete_layer_num == self._end_layer:
                     recv_to_del.append(req_id)
-        
+
         done_sending = set()
         send_to_del = []
         for req_id in self._req_send_finish_set:
@@ -1178,9 +1366,8 @@ class OdKvStorageConnectorWorker:
 
         for req_id in send_to_del:
             self._req_send_finish_set.remove(req_id)
-        
-        return done_sending, done_recving
 
+        return done_sending, done_recving
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """
@@ -1201,9 +1388,9 @@ class OdKvStorageConnectorWorker:
               pass in which they are detected.
         """
         load_fail_block_ids = self._load_failure_block_ids.copy()
-        
+
         # logger.warning(f"{load_fail_block_ids=}")
-        
+
         for block_id in load_fail_block_ids:
             self._load_failure_block_ids.remove(block_id)
         return load_fail_block_ids

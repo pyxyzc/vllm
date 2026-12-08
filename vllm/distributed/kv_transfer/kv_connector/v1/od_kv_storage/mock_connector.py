@@ -64,21 +64,30 @@ class KVConnectorMetadata:
     Abstract Metadata used to communicate between the
     Scheduler KVConnector and Worker KVConnector.
     """
+
     pass
 
 
 class MockConnector(KVConnectorBase_V1):
-
-    def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole,
-                 kv_cache_config: "KVCacheConfig | None" = None,):
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        role: KVConnectorRole,
+        kv_cache_config: "KVCacheConfig | None" = None,
+    ):
         logger.warning(
             "Initializing KVConnectorBase_V1. This API is experimental and "
-            "subject to change in the future as we iterate the design.")
+            "subject to change in the future as we iterate the design."
+        )
         self._connector_metadata = KVConnectorMetadata()
         self._vllm_config = vllm_config
         self._role = role
 
-        self._hit_rate = float(self._vllm_config.kv_transfer_config.get_from_extra_config("hit_rate", "0.9"))
+        self._hit_rate = float(
+            self._vllm_config.kv_transfer_config.get_from_extra_config(
+                "hit_rate", "0.9"
+            )
+        )
 
     @property
     def role(self) -> KVConnectorRole:
@@ -88,8 +97,7 @@ class MockConnector(KVConnectorBase_V1):
     # Worker-side methods
     # ==============================
 
-    def bind_connector_metadata(
-            self, connector_metadata: KVConnectorMetadata) -> None:
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         """Set the connector metadata from the scheduler.
 
         This function should be called by the model runner every time
@@ -129,9 +137,7 @@ class MockConnector(KVConnectorBase_V1):
         """
         return
 
-
-    def start_load_kv(self, forward_context: "ForwardContext",
-                      **kwargs) -> None:
+    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         """
         Start loading the KV cache from the connector to vLLM's paged
         KV buffer. This is called from the forward context before the
@@ -148,7 +154,6 @@ class MockConnector(KVConnectorBase_V1):
         """
         pass
 
-
     def wait_for_layer_load(self, layer_name: str) -> None:
         """
         Block until the KV for a specific layer is loaded into vLLM's
@@ -162,9 +167,13 @@ class MockConnector(KVConnectorBase_V1):
         """
         pass
 
-
-    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-                      attn_metadata: "AttentionMetadata", **kwargs) -> None:
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: "AttentionMetadata",
+        **kwargs,
+    ) -> None:
         """
         Start saving a layer of KV cache from vLLM's paged buffer
         to the connector. This is called from within attention layer to
@@ -178,7 +187,6 @@ class MockConnector(KVConnectorBase_V1):
             **kwargs: additional arguments for the save operation.
         """
         pass
-
 
     def wait_for_save(self):
         """
@@ -210,7 +218,6 @@ class MockConnector(KVConnectorBase_V1):
     # Scheduler-side methods
     # ==============================
 
-
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -240,10 +247,9 @@ class MockConnector(KVConnectorBase_V1):
         return hit_num * block_size, False
         pass
 
-
-    def update_state_after_alloc(self, request: "Request",
-                                 blocks: "KVCacheBlocks",
-                                 num_external_tokens: int):
+    def update_state_after_alloc(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ):
         """
         Update KVConnector state after block allocation.
 
@@ -261,9 +267,9 @@ class MockConnector(KVConnectorBase_V1):
         """
         pass
 
-
     def build_connector_meta(
-            self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
+        self, scheduler_output: SchedulerOutput
+    ) -> KVConnectorMetadata:
         """
         Build the connector metadata for this step.
 

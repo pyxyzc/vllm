@@ -6,9 +6,17 @@ import os
 from typing import TYPE_CHECKING, Any, Optional
 from vllm.config.vllm import VllmConfig
 
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorMetadata, KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.scheduler import OdKvStorageConnectorScheduler
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.worker import OdKvStorageConnectorWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    KVConnectorMetadata,
+    KVConnectorRole,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.scheduler import (
+    OdKvStorageConnectorScheduler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.worker import (
+    OdKvStorageConnectorWorker,
+)
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -23,11 +31,12 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
     from vllm.v1.kv_cache_interface import KVCacheConfig
-    
+
 
 import sys
 import faulthandler
 import signal
+
 faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
 
 
@@ -35,7 +44,6 @@ logger = init_logger(__name__)
 
 
 class OdKvStorageConnector(KVConnectorBase_V1):
-
     # NOTE: This is Simple debug implementation of the KV connector.
     # It save / load the KV cache to / from the disk.
     # It does extra work which will overwrite the existing prefix-cache in GPU
@@ -46,17 +54,23 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         # Each layer's Python wait hook schedules the next prefix load.
         return True
 
-    def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig | None" = None):
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        role: KVConnectorRole,
+        kv_cache_config: "KVCacheConfig | None" = None,
+    ):
         super().__init__(vllm_config=vllm_config, role=role)
         self.engine_id = vllm_config.kv_transfer_config.engine_id
 
         if role == KVConnectorRole.SCHEDULER:
-            self.scheduler = OdKvStorageConnectorScheduler(self._vllm_config, self.engine_id)
+            self.scheduler = OdKvStorageConnectorScheduler(
+                self._vllm_config, self.engine_id
+            )
         elif role == KVConnectorRole.WORKER:
             self.worker = OdKvStorageConnectorWorker(self._vllm_config, self.engine_id)
 
         logger.info(f"{role=}, {os.getpid()}")
-
 
     def clear_connector_metadata(self) -> None:
         """Clear the connector metadata.
@@ -65,7 +79,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         after the model execution.
         """
         self._connector_metadata = KVConnectorMetadata()
-
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """
@@ -77,10 +90,8 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         """
         self.worker.register_kv_caches(kv_caches=kv_caches)
 
-
-    def start_load_kv(self, forward_context: "ForwardContext",
-                      **kwargs) -> None:
-        """Start loading the KV cache from the connector buffer to vLLM's 
+    def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
+        """Start loading the KV cache from the connector buffer to vLLM's
         paged KV buffer.
 
         Args:
@@ -88,18 +99,20 @@ class OdKvStorageConnector(KVConnectorBase_V1):
             **kwargs: additional arguments for the load operation
 
         Note:
-            The number of elements in kv_caches and layer_names should be 
+            The number of elements in kv_caches and layer_names should be
             the same.
         """
-        #self.worker.wait_for_save()
-        self.worker.start_load_kv(forward_context=forward_context, connector_metadata=self._get_connector_metadata())
+        # self.worker.wait_for_save()
+        self.worker.start_load_kv(
+            forward_context=forward_context,
+            connector_metadata=self._get_connector_metadata(),
+        )
         return
-
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Blocking until the KV for a specific layer is loaded into vLLM's
-        paged buffer. 
-        
+        paged buffer.
+
         This interface will be useful for layer-by-layer pipelining.
 
         Args:
@@ -108,23 +121,30 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         self.worker.wait_for_layer_load(layer_name=layer_name)
         return
 
-
-    def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
-                      attn_metadata: "AttentionMetadata", **kwargs) -> None:
-        """Start saving the KV cache of the layer from vLLM's paged buffer 
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: "AttentionMetadata",
+        **kwargs,
+    ) -> None:
+        """Start saving the KV cache of the layer from vLLM's paged buffer
         to the connector.
 
         Args:
             layer_name (str): the name of the layer.
-            kv_layer (torch.Tensor): the paged KV buffer of the current 
+            kv_layer (torch.Tensor): the paged KV buffer of the current
                 layer in vLLM.
             attn_metadata (AttentionMetadata): the attention metadata.
             **kwargs: additional arguments for the save operation.
         """
-        self.worker.save_kv_layer(layer_name=layer_name, kv_layer=kv_layer, attn_metadata=attn_metadata,
-            connector_metadata=self._get_connector_metadata())
+        self.worker.save_kv_layer(
+            layer_name=layer_name,
+            kv_layer=kv_layer,
+            attn_metadata=attn_metadata,
+            connector_metadata=self._get_connector_metadata(),
+        )
         return
-
 
     def wait_for_save(self):
         """
@@ -137,7 +157,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         self.worker.wait_for_save()
         return
 
-    
     def get_block_ids_with_load_errors(self) -> set[int]:
         """
         Get the set of block IDs that failed to load.
@@ -158,7 +177,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         """
         return self.worker.get_block_ids_with_load_errors()
 
-
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -167,14 +185,14 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         """
         Get number of new tokens that can be loaded from the
         external KV cache beyond the num_computed_tokens.
-        
+
         Args:
             request (Request): the request object.
             num_computed_tokens (int): the number of locally
                 computed tokens for this request
 
         Returns:
-            the number of tokens that can be loaded from the 
+            the number of tokens that can be loaded from the
             external KV cache beyond what is already computed.
         """
         # NOTE: in this debug implementation, we assume that the prompt is
@@ -185,21 +203,23 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         # with the block granularity. And it expects the returned blocks and
         # num_computed_tokens to also be aligned with the block granularity.
         # print(f"[get_num_new_matched_tokens], initial num_computed_tokens {num_computed_tokens}")
-        return self.scheduler.get_num_new_matched_tokens(request=request, num_computed_tokens=num_computed_tokens)
-        
+        return self.scheduler.get_num_new_matched_tokens(
+            request=request, num_computed_tokens=num_computed_tokens
+        )
 
-    def update_state_after_alloc(self, request: "Request",
-                                 blocks: "KVCacheBlocks",
-                                 num_external_tokens: int):
+    def update_state_after_alloc(
+        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
+    ):
         """
         Update KVConnector state after block allocation.
 
         If blocks were allocated, add to _requests_need_load,
         such that we load the KVs in the next forward pass.
         """
-        self.scheduler.update_state_after_alloc(request=request, blocks=blocks, num_external_tokens=num_external_tokens)
+        self.scheduler.update_state_after_alloc(
+            request=request, blocks=blocks, num_external_tokens=num_external_tokens
+        )
         return
-
 
     def build_connector_meta(
         self,
@@ -215,7 +235,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
             scheduler_output (SchedulerOutput): the scheduler output object.
         """
         return self.scheduler.build_connector_meta(scheduler_output=scheduler_output)
-
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -233,7 +252,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         """
         return self.worker.get_finished(finished_req_ids=finished_req_ids)
 
-
     def update_connector_output(self, connector_output: KVConnectorOutput) -> set[str]:
         """
         Update KVConnector state from worker-side connectors output.
@@ -243,7 +261,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
                 connectors output.
         """
         return self.scheduler.update_connector_output(connector_output=connector_output)
-
 
     # just for original dynamo
     def request_finished(

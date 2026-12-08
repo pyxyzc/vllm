@@ -3,6 +3,7 @@ import threading
 import traceback
 from vllm.logger import init_logger
 import os
+
 logger = init_logger(__name__)
 
 
@@ -28,7 +29,9 @@ class TaskQueue:
                 func(*args, **kwargs)
             except Exception as e:
                 bt = traceback.print_exc()
-                logger.warning(f"execute func {func.__name__} failed with exception: {e}, trace: {bt}")
+                logger.warning(
+                    f"execute func {func.__name__} failed with exception: {e}, trace: {bt}"
+                )
             finally:
                 self._queue.task_done()  # 标记任务完成，允许 join() 阻塞
 

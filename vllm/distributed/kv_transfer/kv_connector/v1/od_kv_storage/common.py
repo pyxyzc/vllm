@@ -14,7 +14,9 @@ import time
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import TaskQueue
+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import (
+    TaskQueue,
+)
 from vllm.distributed.parallel_state import get_tp_group
 
 import xxhash
@@ -52,6 +54,7 @@ class PdDisaggReqMeta:
     pd disaggregate request meta
     for scheduler worker transmit
     """
+
     local_block_ids: list[int]
     remote_block_hashes: list[int]
     remote_host: str
@@ -69,6 +72,7 @@ class PrefixMeta:
     prefix hit request meta
     for scheduler worker transmit
     """
+
     storage_hit_block_ids: tuple[list[str], list[int]]
     persistent_block_ids: tuple[list[str], list[int]]
     full_block_ids: tuple[list[str], list[int]]
@@ -81,6 +85,7 @@ class OdKvStorageConnectorMetadata(KVConnectorMetadata):
     full kv connector metadata
     for scheduler worker transmit
     """
+
     request_meta: dict[str, PrefixMeta] = field(default_factory=dict)
     pd_disagg_request_meta: dict[str, PdDisaggReqMeta] = field(default_factory=dict)
     scheduler_host: str = ""
@@ -92,6 +97,7 @@ class RequestMeta:
     """
     scheduler side prefix cache request meta
     """
+
     od_kv_block_hashes: list[str] = field(default_factory=list)
     hbm_hit_block_num: int = 0
     # local_computed_block + external_computed_block
@@ -112,6 +118,7 @@ class PdDisaggRequest:
     """
     request structure for communication between prefill and decode node
     """
+
     req_id: list[str]
     transfer_id: list[str]
     layer_id: list[int]
@@ -119,12 +126,12 @@ class PdDisaggRequest:
     def to_bytes(self) -> bytes:
         """object -> JSON byte streams"""
         json_str = json.dumps(asdict(self))
-        return json_str.encode('utf-8')
+        return json_str.encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes):
         """JSON byte streams -> object"""
-        json_dict = json.loads(data.decode('utf-8'))
+        json_dict = json.loads(data.decode("utf-8"))
         return cls(**json_dict)
 
 
@@ -133,6 +140,7 @@ class PdDisaggResponse:
     """
     response structure for communication between prefill and decode node
     """
+
     req_id: list[str]
     transfer_id: list[str]
     layer_id: list[int]
@@ -141,12 +149,12 @@ class PdDisaggResponse:
     def to_bytes(self) -> bytes:
         """object -> JSON byte streams"""
         json_str = json.dumps(asdict(self))
-        return json_str.encode('utf-8')
+        return json_str.encode("utf-8")
 
     @classmethod
     def from_bytes(cls, data: bytes):
         """JSON byte streams -> object"""
-        json_dict = json.loads(data.decode('utf-8'))
+        json_dict = json.loads(data.decode("utf-8"))
         return cls(**json_dict)
 
 
@@ -155,6 +163,7 @@ class PdDisaggSchedulerReqResource:
     """
     pd disaggrate request scheduler side resource structure
     """
+
     local_complete_layer_num: int
     remote_complete_layer_num: int
     remote_host: str
@@ -174,6 +183,7 @@ class PdDisaggSchedulerResourceTracker:
     """
     pd disaggrate request scheduler side resource tracker
     """
+
     def __init__(self):
         self.send_request_resources: dict[str, PdDisaggSchedulerReqResource] = {}
         self.recv_request_resources: dict[str, PdDisaggSchedulerReqResource] = {}
@@ -214,22 +224,20 @@ class PdDisaggWorkerResourceTracker:
 
 @dataclass
 class WorkerBatchIoMetadata:
-
     batch_io_name: str
-    io_num:int
-    layer_idx:int
-    mr_id_list:list[int]
-    block_hash_list:list[int]
-    hbm_addr_list:list[int]
-    storage_offset_list:list[int]
-    length_list:list[int]
-    block_id_list:list[int]
+    io_num: int
+    layer_idx: int
+    mr_id_list: list[int]
+    block_hash_list: list[int]
+    hbm_addr_list: list[int]
+    storage_offset_list: list[int]
+    length_list: list[int]
+    block_id_list: list[int]
     io_id: int
     block_key_list: list["BlockKey"] | None = None
 
 
 class EventPool:
-
     def __init__(self, max_size, num_layers, is_prefill=False):
         self.max_size = max_size
         self.free_events = Queue()
@@ -243,7 +251,9 @@ class EventPool:
             _event.record()
             self.free_events.put(_event)
         self._lock = threading.Lock()
-        logger.debug(f"EventPool create {self.free_events.qsize()} event, max_size: {max_size}, num_layers:{num_layers}")
+        logger.debug(
+            f"EventPool create {self.free_events.qsize()} event, max_size: {max_size}, num_layers:{num_layers}"
+        )
 
     def acquire(self):
         try:
@@ -269,7 +279,7 @@ class EventPool:
         if need_sync:
             try:
                 # if not event.query():
-                event.synchronize() # 必须要sync等数据读/写完成
+                event.synchronize()  # 必须要sync等数据读/写完成
             except Exception as e:
                 logger.error(f"event synchronize failed, err: {e}")
         if need_recycle:
@@ -310,8 +320,7 @@ class RequestHasher:
 
 
 def align_to_block_size(num_tokens: int, block_size) -> int:
-    """Align the number of tokens to the block size.
-    """
+    """Align the number of tokens to the block size."""
     return (num_tokens - 1) // block_size * block_size
 
 
@@ -321,14 +330,16 @@ def get_shared_mem_resources(shm_name, shm_size, engine_id):
     """
     # 1. initialize
     try:
-        shm = shared_memory.SharedMemory(name=shm_name + engine_id, create=True, size=shm_size)
-        shm.buf[:shm_size] = b'\x00' * shm_size # creator clean the memory
+        shm = shared_memory.SharedMemory(
+            name=shm_name + engine_id, create=True, size=shm_size
+        )
+        shm.buf[:shm_size] = b"\x00" * shm_size  # creator clean the memory
     except FileExistsError:
         # sleep for a while to wait shm created
         time.sleep(5)
         shm = shared_memory.SharedMemory(name=shm_name + engine_id)
-    
-    int64_view = shm.buf.cast('q')
+
+    int64_view = shm.buf.cast("q")
     return shm, int64_view
 
 
@@ -345,7 +356,7 @@ def get_event_pipe(pipe_path):
         if not stat.S_ISFIFO(os.stat(pipe_path).st_mode):
             raise RuntimeError(f"path {pipe_path} exists and is not a FIFO pipe")
         print(f"[*] pipe {pipe_path} exists，just use it")
-    
+
     return pipe_path
 
 
@@ -359,10 +370,9 @@ def zmq_ctx(socket_type: Any, addr: str) -> Iterator[zmq.Socket]:
     ctx: Optional[zmq.Context] = None
     try:
         ctx = zmq.Context()  # type: ignore[attr-defined]
-        yield make_zmq_socket(ctx=ctx,
-                              path=addr,
-                              socket_type=socket_type,
-                              bind=socket_type == zmq.ROUTER)
+        yield make_zmq_socket(
+            ctx=ctx, path=addr, socket_type=socket_type, bind=socket_type == zmq.ROUTER
+        )
     finally:
         if ctx is not None:
             ctx.destroy(linger=5000)
@@ -394,6 +404,7 @@ def extract_layer_index(layer_name: str) -> int:
             int_vals.append(int(subname))
         except ValueError:
             continue
-    assert len(int_vals) == 1, (f"layer name {layer_name} should"
-                                " only contain one integer")
-    return int_vals[0]
+    assert len(int_vals) == 1, (
+        f"layer name {layer_name} should only contain one integer"
+    )
+    return int_vals[0]
