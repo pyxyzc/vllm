@@ -1281,6 +1281,9 @@ class OdKvStorageConnectorWorker:
             attn_metadata (AttentionMetadata): the attention metadata.
             **kwargs: additional arguments for the save operation.
         """
+        if self._kv_role == "kv_consumer":
+            return
+
         batch = self._save_batch
         if batch is None:
             return
