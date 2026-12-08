@@ -44,11 +44,11 @@ class FakeXpuStorageWrapper:
     def is_kv_exist(self, req_id: str, block_hash_list: list[int]) -> tuple[int, int]:
         return (0, 0)
 
-    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
+    def xds_get(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int],
                 storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
         return 0
 
-    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int], 
+    def xds_put(self, req_id: str, mr_id_list: list[int], block_hash_list: list[int], hbm_addr_list: list[int],
                 storage_offset_list: list[int], length_list: list[int], stream_id: int) -> int:
         return 0
 
@@ -658,4 +658,3 @@ def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
             mla_cache.nbytes // mla_cache.shape[0],
             eagle_cache.nbytes // eagle_cache.shape[0],
         ]
-
