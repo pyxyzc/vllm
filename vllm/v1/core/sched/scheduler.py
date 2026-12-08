@@ -296,8 +296,7 @@ class Scheduler(SchedulerInterface):
                 max_num_kv_tokens=self.max_num_kv_tokens,
                 vllm_config=self.vllm_config,
             )
-        
-        self.current_step = 0
+
         self._pause_state: PauseState = PauseState.UNPAUSED
 
     def _mamba_block_aligned_split(
@@ -351,21 +350,6 @@ class Scheduler(SchedulerInterface):
         return num_new_tokens
 
     def schedule(self) -> SchedulerOutput:
-        self.current_step += 1
-        
-        if self.running or self.waiting:
-            logger.info(
-                "[SCHED_BEGIN] step=%d scheduler=%s budget=%d max_seqs=%d "
-                "running=%s waiting=%s skipped=%s",
-                self.current_step,
-                type(self).__name__,
-                self.max_num_scheduled_tokens,
-                self.max_num_running_reqs,
-                [r.request_id for r in self.running],
-                [r.request_id for r in self.waiting],
-                [(r.request_id, r.status.name) for r in self.skipped_waiting],
-            )
-
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and

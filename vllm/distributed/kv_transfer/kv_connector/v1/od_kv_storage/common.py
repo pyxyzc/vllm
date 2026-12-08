@@ -46,10 +46,6 @@ G_STORAGE_ACCEPTABLE_LENGTH = 128 * 1024
 G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
 
 
-# debug
-G_DEBUG = False
-
-
 @dataclass
 class PdDisaggReqMeta:
     """
@@ -229,7 +225,6 @@ class WorkerBatchIoMetadata:
     length_list:list[int]
     block_id_list:list[int]
     io_id: int
-    load_started_at: float | None = None
     block_key_list: list["BlockKey"] | None = None
 
 

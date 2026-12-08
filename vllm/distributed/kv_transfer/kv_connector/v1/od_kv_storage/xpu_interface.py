@@ -57,7 +57,6 @@ class XPUStorageInterface():
         pass
 
 
-    #@timeit
     def xds_init(self, base_addr: list[int], kv_len: list[int]) -> int:
         ''' 
             同步接口, 调用2层接口
@@ -106,7 +105,6 @@ class XPUStorageInterface():
         return lower_64s, upper_64s
 
 
-    #@timeit
     def is_kv_exist(self, req_id: str, block_hash_list: list[int]) -> tuple[int, int]:
         '''
             同步接口, 调用2层接口
@@ -116,8 +114,6 @@ class XPUStorageInterface():
             OUTPUT:
                 status (-1 failed) 或命中block个数
         '''
-        id = self._str_to_int_id(req_id)
-
         ret = 0
         hit_result = 0
         if self.device_type == "npu":
@@ -130,11 +126,9 @@ class XPUStorageInterface():
                 hit_result = 0
             pass
 
-        logger.error(f"exist ret: {hit_result}")
         return ret, hit_result
 
 
-    #@timeit
     def xds_get(
         self,
         req_id: str | int,
@@ -202,7 +196,6 @@ class XPUStorageInterface():
         pass
 
 
-    #@timeit
     def xds_put(
         self,
         req_id: str | int,

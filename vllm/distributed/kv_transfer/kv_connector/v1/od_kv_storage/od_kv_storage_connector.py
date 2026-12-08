@@ -7,11 +7,8 @@ from typing import TYPE_CHECKING, Any, Optional
 from vllm.config.vllm import VllmConfig
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1, KVConnectorMetadata, KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import G_DEBUG
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.scheduler import OdKvStorageConnectorScheduler
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.time_counter import clean_time_stats, print_time_stats
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.worker import OdKvStorageConnectorWorker
-from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -68,9 +65,6 @@ class OdKvStorageConnector(KVConnectorBase_V1):
         after the model execution.
         """
         self._connector_metadata = KVConnectorMetadata()
-        if G_DEBUG:
-            print_time_stats(get_tensor_model_parallel_rank())
-        clean_time_stats()
 
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):

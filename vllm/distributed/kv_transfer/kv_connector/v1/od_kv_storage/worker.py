@@ -3,7 +3,6 @@ import collections
 import os
 import queue
 import threading
-import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -41,9 +40,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mooncake_plugin 
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.task_queue import (
     TaskQueue,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.time_counter import (
-    timeit,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.xpu_interface import (
     XPUStorageInterface,
@@ -427,14 +423,6 @@ class OdKvStorageConnectorWorker:
 
                 try:
                     for io_metadata in input_param_arr:
-                        
-                        # logger.info(
-                            # "[AIV_GET] [READ] pid=%d rank=%s request=%s lens=%d",
-                            # os.getpid(),
-                            # self._tp_rank,
-                            # io_metadata.batch_io_name,
-                            # len(io_metadata.length_list),
-                        # )
                         self._storage_interface.xds_get(
                             req_id=io_metadata.io_id,
                             mr_id_list=io_metadata.mr_id_list,
@@ -775,11 +763,9 @@ class OdKvStorageConnectorWorker:
                     batch.ready.notify_all()
 
             with get_module().stream(self._load_stream):
-                load_started_at = time.perf_counter()
                 for io in self._layer_xds_input(
                     slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
                 ):
-                    io.load_started_at = load_started_at
                     self._storage_interface.xds_get(
                         req_id=io.io_id,
                         mr_id_list=io.mr_id_list,
@@ -806,7 +792,6 @@ class OdKvStorageConnectorWorker:
                 batch.ready.notify_all()
             raise
 
-    @timeit
     def start_load_kv(
         self,
         forward_context: "ForwardContext",
@@ -857,7 +842,6 @@ class OdKvStorageConnectorWorker:
             batch_id, io_seq, req_ids, connector_metadata, store_hashes, store_block_ids
         )
 
-    @timeit
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Prefetch the next layer while waiting for this layer's slices."""
         batch = self._load_batch
@@ -905,7 +889,6 @@ class OdKvStorageConnectorWorker:
     def _wait_for_load_submissions(
         self, batch: _PrefixLoadBatch, layer_idx: int
     ) -> None:
-        wait_started_at = time.perf_counter()
         with batch.ready:
             batch.ready.wait_for(lambda: batch.slices is not None or batch.error)
             if batch.slices is None:
@@ -914,7 +897,6 @@ class OdKvStorageConnectorWorker:
             io_count = len(batch.slices)
             submissions = batch.submitted[layer_idx]
 
-        load_started_at = None
         wait_error = None
         for _ in range(io_count):
             with batch.ready:
@@ -923,8 +905,6 @@ class OdKvStorageConnectorWorker:
                     assert batch.error is not None
                     raise batch.error
                 io, event = submissions.popleft()
-            if load_started_at is None:
-                load_started_at = io.load_started_at
             try:
                 ret, result_list = self._storage_interface.xds_wait(
                     io.io_id, io.io_num, self._load_wait_stream_id, record_event=event
@@ -946,15 +926,6 @@ class OdKvStorageConnectorWorker:
 
         if wait_error is not None:
             raise wait_error
-
-        if load_started_at is not None:
-            wait_finished_at = time.perf_counter()
-            wait_ms = (wait_finished_at - wait_started_at) * 1000
-            submit_ms = (wait_finished_at - load_started_at) * 1000
-            print(
-                f"xds_get batch={batch.batch_id} layer={layer_idx} io_count={io_count} "
-                f"wait_ms={wait_ms:.3f} submit_to_wait_done_ms={submit_ms:.3f}"
-            )
 
     def _drain_prefetched_loads(self, batch: _PrefixLoadBatch) -> None:
         # A forward can exit with submitted GETs whose layer hook never ran.
@@ -1116,7 +1087,6 @@ class OdKvStorageConnectorWorker:
                 )
 
 
-    @timeit
     def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
                       attn_metadata: "AttentionMetadata", connector_metadata: OdKvStorageConnectorMetadata, **kwargs) -> None:
         """Start saving the KV cache of the layer from vLLM's paged buffer 
@@ -1155,7 +1125,6 @@ class OdKvStorageConnectorWorker:
         )
 
 
-    @timeit
     def wait_for_save(self):
         """
         Block until all the save operations is done. This is called
@@ -1171,7 +1140,6 @@ class OdKvStorageConnectorWorker:
         self._load_batch = None
 
 
-    @timeit
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
@@ -1214,7 +1182,6 @@ class OdKvStorageConnectorWorker:
         return done_sending, done_recving
 
 
-    @timeit
     def get_block_ids_with_load_errors(self) -> set[int]:
         """
         Get the set of block IDs that failed to load.
