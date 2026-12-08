@@ -85,8 +85,12 @@ class _XdsSlice:
 class _PrefixLoadBatch:
     batch_id: int
     io_seq: int
+    block_hashes: list[str]
+    block_ids: list[int]
     ready: threading.Condition = field(default_factory=threading.Condition)
-    io_count: int | None = None
+    slices: list[_XdsSlice] | None = None
+    # Preserve submission order when draining layers whose wait hooks were skipped.
+    pending_layers: dict[int, None] = field(default_factory=dict)
     submitted: collections.defaultdict[
         int, collections.deque[tuple[WorkerBatchIoMetadata, torch.cuda.Event | None]]
     ] = field(default_factory=lambda: collections.defaultdict(collections.deque))
@@ -743,45 +747,59 @@ class OdKvStorageConnectorWorker:
                 block_key_list=io_slice.block_keys,
             )
 
-    def _async_submit_load_task(
-        self,
-        batch: _PrefixLoadBatch,
-        block_hashes: list[str],
-        block_ids: list[int],
-    ) -> None:
+    def _enqueue_layer_load(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
+        """Queue a layer once. The caller holds batch.ready."""
+        if (
+            layer_idx >= self._start_layer + self._kv_cache_layer_num
+            or layer_idx in batch.pending_layers
+            or layer_idx in batch.layer_waits
+            or batch.error is not None
+        ):
+            return
+
+        self._async_layer_load_task_queue.enqueue(
+            self._async_submit_load_task, batch, layer_idx
+        )
+        batch.pending_layers[layer_idx] = None
+
+    def _async_submit_load_task(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
         try:
-            slices = self.prepare_xds_input(block_hashes, block_ids)
             with batch.ready:
-                batch.io_count = len(slices)
-                batch.ready.notify_all()
+                if batch.error is not None:
+                    return
+                slices = batch.slices
+            if slices is None:
+                slices = self.prepare_xds_input(batch.block_hashes, batch.block_ids)
+                with batch.ready:
+                    batch.slices = slices
+                    batch.ready.notify_all()
+
             with get_module().stream(self._load_stream):
-                layer_end = self._start_layer + self._kv_cache_layer_num
-                for layer_idx in range(self._start_layer, layer_end):
-                    load_started_at = time.perf_counter()
-                    for io in self._layer_xds_input(
-                        slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
-                    ):
-                        io.load_started_at = load_started_at
-                        self._storage_interface.xds_get(
-                            req_id=io.io_id,
-                            mr_id_list=io.mr_id_list,
-                            block_hash_list=io.block_hash_list,
-                            hbm_addr_list=io.hbm_addr_list,
-                            storage_offset_list=io.storage_offset_list,
-                            length_list=io.length_list,
-                            stream_id=self._load_stream_id,
-                            block_key_list=io.block_key_list,
-                        )
-                        event = None
-                        if self._device_type == "cuda":
-                            event = get_module().Event()
-                            event.record(self._load_stream)
-                        with batch.ready:
-                            submissions = batch.submitted[layer_idx]
-                            first_ready = not submissions
-                            submissions.append((io, event))
-                            if first_ready:
-                                batch.ready.notify_all()
+                load_started_at = time.perf_counter()
+                for io in self._layer_xds_input(
+                    slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
+                ):
+                    io.load_started_at = load_started_at
+                    self._storage_interface.xds_get(
+                        req_id=io.io_id,
+                        mr_id_list=io.mr_id_list,
+                        block_hash_list=io.block_hash_list,
+                        hbm_addr_list=io.hbm_addr_list,
+                        storage_offset_list=io.storage_offset_list,
+                        length_list=io.length_list,
+                        stream_id=self._load_stream_id,
+                        block_key_list=io.block_key_list,
+                    )
+                    event = None
+                    if self._device_type == "cuda":
+                        event = get_module().Event()
+                        event.record(self._load_stream)
+                    with batch.ready:
+                        submissions = batch.submitted[layer_idx]
+                        first_ready = not submissions
+                        submissions.append((io, event))
+                        if first_ready:
+                            batch.ready.notify_all()
         except Exception as exc:
             with batch.ready:
                 batch.error = exc
@@ -794,7 +812,7 @@ class OdKvStorageConnectorWorker:
         forward_context: "ForwardContext",
         connector_metadata: OdKvStorageConnectorMetadata,
     ) -> None:
-        """Queue prefix loads and retain the block pairs needed for saves."""
+        """Start loading the first local layer and retain the block pairs for saves."""
         self._load_batch = None
         self._save_batch = None
         if self._kv_role == "kv_consumer":
@@ -823,10 +841,11 @@ class OdKvStorageConnectorWorker:
             hit_hashes.extend(hashes)
             hit_block_ids.extend(block_ids)
         if hit_hashes:
-            load_batch = self._load_batch = _PrefixLoadBatch(batch_id, io_seq)
-            self._async_layer_load_task_queue.enqueue(
-                self._async_submit_load_task, load_batch, hit_hashes, hit_block_ids
+            load_batch = self._load_batch = _PrefixLoadBatch(
+                batch_id, io_seq, hit_hashes, hit_block_ids
             )
+            with load_batch.ready:
+                self._enqueue_layer_load(load_batch, self._start_layer)
 
         store_hashes: list[str] = []
         store_block_ids: list[int] = []
@@ -840,7 +859,7 @@ class OdKvStorageConnectorWorker:
 
     @timeit
     def wait_for_layer_load(self, layer_name: str) -> None:
-        """Wait for the slices of this layer as the load worker submits them."""
+        """Prefetch the next layer while waiting for this layer's slices."""
         batch = self._load_batch
         if batch is None:
             return
@@ -852,36 +871,51 @@ class OdKvStorageConnectorWorker:
 
         # Only one caller consumes the submissions for a layer. Other callers
         # (for example another microbatch) share its completion or failure.
+        claimed: list[tuple[int, Future[None]]] = []
         with batch.ready:
             completion = batch.layer_waits.get(layer_idx)
-            owns_wait = completion is None
             if completion is None:
-                completion = batch.layer_waits[layer_idx] = Future()
-        if not owns_wait:
-            completion.result()
-            return
+                # Queue the current layer on demand if its predecessor was skipped.
+                self._enqueue_layer_load(batch, layer_idx)
+                self._enqueue_layer_load(batch, layer_idx + 1)
 
-        try:
-            self._wait_for_load_submissions(batch, layer_idx)
-        except Exception as exc:
-            completion.set_exception(exc)
-            raise
-        else:
-            completion.set_result(None)
+                # Drain skipped layers ahead of this one in the submit queue so
+                # backpressure on an earlier GET cannot stall this layer.
+                for queued_layer in batch.pending_layers:
+                    if queued_layer == layer_idx:
+                        break
+                    if queued_layer not in batch.layer_waits:
+                        earlier = batch.layer_waits[queued_layer] = Future()
+                        claimed.append((queued_layer, earlier))
+                completion = batch.layer_waits[layer_idx] = Future()
+                claimed.append((layer_idx, completion))
+
+        for claimed_layer, result in claimed:
+            try:
+                self._wait_for_load_submissions(batch, claimed_layer)
+            except Exception as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(None)
+            finally:
+                with batch.ready:
+                    batch.pending_layers.pop(claimed_layer, None)
+        completion.result()
 
     def _wait_for_load_submissions(
         self, batch: _PrefixLoadBatch, layer_idx: int
     ) -> None:
         wait_started_at = time.perf_counter()
         with batch.ready:
-            batch.ready.wait_for(lambda: batch.io_count is not None or batch.error)
-            io_count = batch.io_count
-            if io_count is None:
+            batch.ready.wait_for(lambda: batch.slices is not None or batch.error)
+            if batch.slices is None:
                 assert batch.error is not None
                 raise batch.error
+            io_count = len(batch.slices)
             submissions = batch.submitted[layer_idx]
 
         load_started_at = None
+        wait_error = None
         for _ in range(io_count):
             with batch.ready:
                 batch.ready.wait_for(lambda: submissions or batch.error)
@@ -891,9 +925,15 @@ class OdKvStorageConnectorWorker:
                 io, event = submissions.popleft()
             if load_started_at is None:
                 load_started_at = io.load_started_at
-            ret, result_list = self._storage_interface.xds_wait(
-                io.io_id, io.io_num, self._load_wait_stream_id, record_event=event
-            )
+            try:
+                ret, result_list = self._storage_interface.xds_wait(
+                    io.io_id, io.io_num, self._load_wait_stream_id, record_event=event
+                )
+            except Exception as exc:
+                self._load_failure_block_ids.update(io.block_id_list)
+                if wait_error is None:
+                    wait_error = exc
+                continue
             if ret != 0:
                 logger.error(
                     "get failed! io: %s, result_list: %s", io.batch_io_name, result_list
@@ -904,6 +944,9 @@ class OdKvStorageConnectorWorker:
                     if result > 0
                 )
 
+        if wait_error is not None:
+            raise wait_error
+
         if load_started_at is not None:
             wait_finished_at = time.perf_counter()
             wait_ms = (wait_finished_at - wait_started_at) * 1000
@@ -912,6 +955,14 @@ class OdKvStorageConnectorWorker:
                 f"xds_get batch={batch.batch_id} layer={layer_idx} io_count={io_count} "
                 f"wait_ms={wait_ms:.3f} submit_to_wait_done_ms={submit_ms:.3f}"
             )
+
+    def _drain_prefetched_loads(self, batch: _PrefixLoadBatch) -> None:
+        # A forward can exit with submitted GETs whose layer hook never ran.
+        for layer_idx in batch.pending_layers:
+            try:
+                self._wait_for_load_submissions(batch, layer_idx)
+            except Exception:
+                logger.exception("Failed to finish prefix load for layer %s", layer_idx)
 
     def _send_save_complete_layer_to_scheduler(self, req_ids: list[str], layer_idx: int,
         connector_metadata: OdKvStorageConnectorMetadata):
@@ -1115,6 +1166,8 @@ class OdKvStorageConnectorWorker:
         """
         self._save_queue.join()
         self._save_batch = None
+        if self._load_batch is not None:
+            self._drain_prefetched_loads(self._load_batch)
         self._load_batch = None
 
 
