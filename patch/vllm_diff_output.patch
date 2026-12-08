@@ -3920,10 +3920,10 @@ index 0000000000000000000000000000000000000000..f451e5777e895528f0f88f0bbba46030
 +                self._worker_thread.join()
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b527f79050d1bfc75f012a64cecaf3f400e7efe
+index 0000000000000000000000000000000000000000..be8ddc496dafe40c6c42765e50741064b20dedeb
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
-@@ -0,0 +1,1395 @@
+@@ -0,0 +1,1398 @@
 +import asyncio
 +import collections
 +import os
@@ -5207,6 +5207,9 @@ index 0000000000000000000000000000000000000000..7b527f79050d1bfc75f012a64cecaf3f
 +            attn_metadata (AttentionMetadata): the attention metadata.
 +            **kwargs: additional arguments for the save operation.
 +        """
++        if self._kv_role == "kv_consumer":
++            return
++
 +        batch = self._save_batch
 +        if batch is None:
 +            return
