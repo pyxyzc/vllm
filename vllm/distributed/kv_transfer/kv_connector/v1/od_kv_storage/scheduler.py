@@ -254,7 +254,7 @@ class OdKvStorageConnectorScheduler:
         nds_block_ids = self.generate_hash_token_ids(self._block_size, all_token_ids)    #该请求所有block的hash
         external_block_ids = nds_block_ids[hbm_hit_block_num:] if padding_size == 0 else nds_block_ids[hbm_hit_block_num:-1]
         
-        ret, external_hit_blocks = self._npu_interface.is_kv_exist(
+        _, external_hit_blocks = self._npu_interface.is_kv_exist(
             request.request_id, external_block_ids
         )
         
@@ -265,17 +265,6 @@ class OdKvStorageConnectorScheduler:
 
         if num_total_hit_tokens == request.num_tokens:
             external_hit_tokens -= 1
-        logger.info(
-            "[XDS_EXIST] request_id=%s status=%d queried_blocks=%d hbm_hit_blocks=%d "
-            "external_hit_blocks=%d total_hit_blocks=%d external_hit_tokens=%d",
-            request.request_id,
-            ret,
-            len(external_block_ids),
-            hbm_hit_block_num,
-            external_hit_blocks,
-            total_hit_block_num,
-            external_hit_tokens,
-        )
 
         self._requests_meta[request.request_id] = RequestMeta(
             od_kv_block_hashes=nds_block_ids,
