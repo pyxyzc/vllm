@@ -664,6 +664,26 @@ index 0000000000000000000000000000000000000000..a37a78bcabec9237365b831908a741c2
 +            mla_cache.nbytes // mla_cache.shape[0],
 +            eagle_cache.nbytes // eagle_cache.shape[0],
 +        ]
+diff --git a/vllm/distributed/kv_transfer/kv_connector/factory.py b/vllm/distributed/kv_transfer/kv_connector/factory.py
+index f691b9f18e92477ae99f26dec92c2bf26b8f082d..3cea0ca9f82ad0ebf802c1f41f58b10869415aeb 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/factory.py
++++ b/vllm/distributed/kv_transfer/kv_connector/factory.py
+@@ -226,3 +226,15 @@ KVConnectorFactory.register_connector(
+     "vllm.distributed.kv_transfer.kv_connector.v1.hf3fs.hf3fs_connector",
+     "HF3FSKVConnector",
+ )
++
++# kv storage
++KVConnectorFactory.register_connector(
++    "OdKvStorageConnector",
++    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.od_kv_storage_connector",
++    "OdKvStorageConnector")
++
++# kv storage
++KVConnectorFactory.register_connector(
++    "MockConnector",
++    "vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.mock_connector",
++    "MockConnector")
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..2bf5f03c82b3b556abf423041db01e1965455dce
