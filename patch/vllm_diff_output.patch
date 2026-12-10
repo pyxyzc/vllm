@@ -1006,15 +1006,16 @@ index 0000000000000000000000000000000000000000..05b03552a9fd692189717f44eb6cfa6e
 +    assert worker.get_block_ids_with_load_errors() == expected_failures
 diff --git a/tests/v1/kv_connector/unit/test_od_kv_storage_pd_producer.py b/tests/v1/kv_connector/unit/test_od_kv_storage_pd_producer.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1138681e78dfbec5a93f5ad4fe4f7410f4f1b5b
+index 0000000000000000000000000000000000000000..1ee0b969d331625115cc8e9a072fa037291087a0
 --- /dev/null
 +++ b/tests/v1/kv_connector/unit/test_od_kv_storage_pd_producer.py
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,333 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
 +from collections import defaultdict
 +from contextlib import nullcontext
++from itertools import count
 +from threading import Lock
 +from types import SimpleNamespace
 +from unittest.mock import Mock
@@ -1075,8 +1076,7 @@ index 0000000000000000000000000000000000000000..e1138681e78dfbec5a93f5ad4fe4f741
 +    assert query(3).layer_id == [5]
 +    worker._send_save_complete_layer_to_scheduler(["req"], 8, metadata)
 +    socket.send_multipart.assert_not_called()
-+    for layer in range(5, 8):
-+        worker._send_save_complete_layer_to_scheduler(["req"], layer, metadata)
++    worker._send_save_complete_layer_to_scheduler(["req"], 5, metadata, layer_count=3)
 +    worker._send_save_complete_layer_to_scheduler(["req"], 8, metadata)
 +    socket.send_multipart.assert_called_once_with([b"", b"done"])
 +    response = query(3)
@@ -1124,11 +1124,34 @@ index 0000000000000000000000000000000000000000..e1138681e78dfbec5a93f5ad4fe4f741
 +    assert resource.transfer_id == "prefill"
 +
 +
-+def test_pd_failed_put_waits_for_mooncake_source(od_modules, monkeypatch):
-+    _, _, module = od_modules
++def _make_store_worker(module, start_layer, layer_count):
 +    worker = module.OdKvStorageConnectorWorker.__new__(
 +        module.OdKvStorageConnectorWorker
 +    )
++    worker._start_layer = start_layer
++    worker._end_layer = start_layer + layer_count
++    worker._kv_cache_layer_num = layer_count
++    worker._device_type = "npu"
++    worker._use_mla = False
++    worker._tp_rank = 0
++    worker._physical_key_block_size = 32
++    worker._physical_val_block_size = 16
++    worker._block_one_layer_len = worker._storage_block_one_layer_len = 48
++    worker._prefix_io_stream = SimpleNamespace(npu_stream=13)
++    worker._prefix_io_stream_id = 13
++    worker._load_batch = None
++    worker._storage_interface = Mock()
++    ids = count()
++    worker._storage_interface._str_to_int_id.side_effect = lambda _: next(ids)
++    worker._storage_interface.batch_get_block_key.side_effect = list
++    worker._init_xds_layout()
++    return worker
++
++
++@pytest.mark.parametrize("submit_put", [False, True], ids=["unsubmitted", "one-layer"])
++def test_pd_failed_put_waits_for_mooncake_source(od_modules, monkeypatch, submit_put):
++    _, _, module = od_modules
++    worker = _make_store_worker(module, start_layer=3, layer_count=2)
 +    worker._kv_role = "kv_producer"
 +    worker._enable_failure_escape = True
 +    worker._pd_progress_lock = Lock()
@@ -1137,8 +1160,8 @@ index 0000000000000000000000000000000000000000..e1138681e78dfbec5a93f5ad4fe4f741
 +    worker._mooncake_plugin = SimpleNamespace(
 +        update_need_send=lambda *args: sequence.append(("fallback", args))
 +    )
-+    worker._send_save_complete_layer_to_scheduler = lambda *args: sequence.append(
-+        ("publish", args)
++    worker._send_save_complete_layer_to_scheduler = Mock(
++        side_effect=lambda *_args, **_kwargs: sequence.append(("publish", None))
 +    )
 +
 +    def synchronize_event(event):
@@ -1152,16 +1175,174 @@ index 0000000000000000000000000000000000000000..e1138681e78dfbec5a93f5ad4fe4f741
 +            "req": SimpleNamespace(persistent_block_ids=blocks, full_block_ids=blocks)
 +        }
 +    )
-+    batch = SimpleNamespace(
-+        slices=[SimpleNamespace(block_ids=[42])],
-+        connector_metadata=metadata,
-+        req_ids=["req"],
++    batch = module._PrefixSaveBatch(0, 0, ["req"], metadata, *blocks)
++    slices = worker.prepare_xds_input(*blocks, layer_count=2)
++    submitted = (
++        list(worker._xds_input(slices, 3, "put-test", 0, 0)) if submit_put else []
++    )
++    if submitted:
++        assert len(submitted) == 1
++        io = submitted[0]
++        results = [0] * io.io_num
++        # MR 3 is V on the second local layer. Only this layer should
++        # publish a failure for block 42.
++        index = list(zip(io.mr_id_list, io.block_id_list, strict=True)).index((3, 42))
++        results[index] = 1
++        worker._storage_interface.xds_wait.return_value = (1, results)
++
++    worker._wait_for_store_group(batch, 3, 5, slices, submitted, [17, 18])
++
++    assert sequence[:2] == [("wait", 17), ("wait", 18)]
++    assert sequence[-1] == ("publish", None)
++    worker._send_save_complete_layer_to_scheduler.assert_called_once_with(
++        ["req"], 3, metadata, layer_count=2
++    )
++    fallback_layers = {
++        args[2]: args[3] for step, args in sequence if step == "fallback"
++    }
++    expected = {3: [], 4: [-1]} if submit_put else {3: [-2, -1], 4: [-2, -1]}
++    assert fallback_layers == worker._store_failure_block_ids["req"] == expected
++
++
++def _mock_put_worker(module, monkeypatch, start_layer, layer_count, block_count=1):
++    worker = _make_store_worker(module, start_layer, layer_count)
++    worker._kv_role = "kv_both"
++    worker._enable_failure_escape = False
++    metadata = SimpleNamespace()
++    worker._save_batch = module._PrefixSaveBatch(
++        0,
++        0,
++        ["req"],
++        metadata,
++        list(range(5, 5 + block_count)),
++        list(range(42, 42 + block_count)),
++    )
++    worker._send_save_complete_layer_to_scheduler = Mock()
++    worker._save_queue = Mock()
++    worker._save_queue.enqueue.side_effect = lambda fn, *args: fn(*args)
++
++    monkeypatch.setattr(module, "G_PREFIX_SAVE_LAYER_GROUP_SIZE", 3)
++    source_stream = SimpleNamespace(npu_stream=23)
++    device = SimpleNamespace(
++        current_stream=lambda: source_stream, stream=lambda _: nullcontext()
++    )
++    monkeypatch.setattr(module, "get_module", lambda: device)
++    event_ids = count(17)
++    runtime = Mock()
++    runtime.create_event.side_effect = lambda: (next(event_ids), 0)
++    for name in ("record_event", "stream_wait_event", "destroy_event"):
++        getattr(runtime, name).return_value = 0
++    monkeypatch.setattr(module, "acl", SimpleNamespace(rt=runtime))
++
++    storage = worker._storage_interface
++    storage.xds_put.return_value = 0
++    storage.xds_wait.side_effect = lambda _req_id, n, _stream_id: (0, [0] * n)
++    return worker, source_stream, runtime, metadata
++
++
++@pytest.mark.parametrize(("start_layer", "layer_count"), [(0, 6), (5, 5)])
++def test_prefix_puts_enqueue_only_when_each_local_group_completes(
++    od_modules, monkeypatch, start_layer, layer_count
++):
++    _, _, module = od_modules
++    worker, source_stream, runtime, metadata = _mock_put_worker(
++        module, monkeypatch, start_layer, layer_count
++    )
++    storage = worker._storage_interface
++    group_starts = range(start_layer, worker._end_layer, 3)
++    group_ends = [min(i + 3, worker._end_layer) for i in group_starts]
++    for layer_idx in range(start_layer, worker._end_layer):
++        # Each full group has two distinct producer streams, despite 3 layers.
++        source_stream.npu_stream = (23, 24, 23)[(layer_idx - start_layer) % 3]
++        worker.save_kv_layer(
++            f"model.layers.{layer_idx}.self_attn", None, None, metadata
++        )
++        completed = sum(group_end <= layer_idx + 1 for group_end in group_ends)
++        assert worker._save_queue.enqueue.call_count == completed
++        assert storage.xds_put.call_count == completed
++        assert runtime.record_event.call_count == 2 * completed
++
++    expected = [
++        tuple(range(i, end)) for i, end in zip(group_starts, group_ends, strict=True)
++    ]
++    written = [
++        tuple(dict.fromkeys(start_layer + mr // 2 for mr in call.kwargs["mr_id_list"]))
++        for call in storage.xds_put.call_args_list
++    ]
++    assert written == expected
++    assert storage.xds_wait.call_count == 2
++    recorded_streams = [call.args[1] for call in runtime.record_event.call_args_list]
++    assert recorded_streams == [23, 24, 23, 24]
++    assert runtime.stream_wait_event.call_count == runtime.destroy_event.call_count == 4
++    worker.wait_for_save()
++    assert worker._save_queue.enqueue.call_count == 2
++    worker._save_queue.join.assert_called_once()
++
++
++def test_prefix_puts_flush_observed_layers_when_middle_layer_is_missing(
++    od_modules, monkeypatch
++):
++    _, _, module = od_modules
++    worker, _, _, metadata = _mock_put_worker(
++        module, monkeypatch, start_layer=5, layer_count=3
++    )
++    storage = worker._storage_interface
++
++    for layer_idx in (5, 7):
++        worker.save_kv_layer(
++            f"model.layers.{layer_idx}.self_attn", None, None, metadata
++        )
++    worker._save_queue.enqueue.assert_not_called()
++    storage.xds_put.assert_not_called()
++
++    worker.wait_for_save()
++
++    written_mrs = [call.kwargs["mr_id_list"] for call in storage.xds_put.call_args_list]
++    assert written_mrs == [[0, 1], [4, 5]]
++    published = worker._send_save_complete_layer_to_scheduler.call_args_list
++    assert [(call.args[1], call.kwargs["layer_count"]) for call in published] == [
++        (5, 1),
++        (7, 1),
++    ]
++    worker._save_queue.join.assert_called_once()
++
++
++def test_prefix_puts_wait_all_sdk_slices_before_publishing_group(
++    od_modules, monkeypatch
++):
++    _, _, module = od_modules
++    # Three layers x two fragments x 171 blocks exceeds the 1024 SDK limit.
++    worker, _, _, metadata = _mock_put_worker(
++        module, monkeypatch, start_layer=0, layer_count=3, block_count=171
++    )
++    storage = worker._storage_interface
++    steps = []
++
++    def submit(**kwargs):
++        steps.append(("put", kwargs["req_id"], len(kwargs["mr_id_list"])))
++        return 0
++
++    def wait(req_id, descriptor_count, _stream_id):
++        steps.append(("wait", req_id, descriptor_count))
++        return 0, [0] * descriptor_count
++
++    storage.xds_put.side_effect = submit
++    storage.xds_wait.side_effect = wait
++    worker._send_save_complete_layer_to_scheduler.side_effect = (
++        lambda *_args, **_kwargs: steps.append(("publish",))
 +    )
 +
-+    worker._wait_for_store_layer(batch, 3, [], end_event=17)
++    for layer_idx in range(3):
++        worker.save_kv_layer(
++            f"model.layers.{layer_idx}.self_attn", None, None, metadata
++        )
 +
-+    assert [step for step, _ in sequence] == ["wait", "fallback", "publish"]
-+    assert worker._store_failure_block_ids["req"][3] == [-1]
++    assert [step[0] for step in steps] == ["put", "put", "wait", "wait", "publish"]
++    assert [step[2] for step in steps[:2]] == [1024, 2]
++    assert [step[1:] for step in steps[:2]] == [step[1:] for step in steps[2:4]]
++    worker._send_save_complete_layer_to_scheduler.assert_called_once_with(
++        ["req"], 0, metadata, layer_count=3
++    )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/factory.py b/vllm/distributed/kv_transfer/kv_connector/factory.py
 index f691b9f18e92477ae99f26dec92c2bf26b8f082d..3cea0ca9f82ad0ebf802c1f41f58b10869415aeb 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/factory.py
@@ -1184,10 +1365,10 @@ index f691b9f18e92477ae99f26dec92c2bf26b8f082d..3cea0ca9f82ad0ebf802c1f41f58b108
 +    "MockConnector")
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9563664a35fce658704ff673b8eb6e3002aa1fae
+index 0000000000000000000000000000000000000000..00cdb1eb054560e38c13d113a9c2ff19f7b97ddc
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/common.py
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,417 @@
 +# jyf add
 +import collections
 +import contextlib
@@ -1238,6 +1419,8 @@ index 0000000000000000000000000000000000000000..9563664a35fce658704ff673b8eb6e30
 +G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
 +# Number of adjacent local layers in a prefix GET group.
 +G_PREFIX_LOAD_LAYER_GROUP_SIZE = 3
++# Number of adjacent local layers in a prefix PUT group.
++G_PREFIX_SAVE_LAYER_GROUP_SIZE = 3
 +
 +
 +@dataclass
@@ -4352,16 +4535,16 @@ index 0000000000000000000000000000000000000000..f451e5777e895528f0f88f0bbba46030
 +                self._worker_thread.join()
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9979c1f0b
+index 0000000000000000000000000000000000000000..e7926d0faa825b0f3d9e625f2fb364c6e0c29e09
 --- /dev/null
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/od_kv_storage/worker.py
-@@ -0,0 +1,1384 @@
+@@ -0,0 +1,1482 @@
 +import asyncio
 +import collections
 +import os
 +import queue
 +import threading
-+from collections.abc import Iterator, Sequence
++from collections.abc import Iterable, Iterator, Sequence
 +from concurrent.futures import Future
 +from dataclasses import dataclass, field
 +from itertools import groupby
@@ -4377,6 +4560,7 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +    G_BATCH_IO_ACCEPTABLE_LENGTH,
 +    G_BEST_LAYER_RATE,
 +    G_PREFIX_LOAD_LAYER_GROUP_SIZE,
++    G_PREFIX_SAVE_LAYER_GROUP_SIZE,
 +    G_STORAGE_ACCEPTABLE_LENGTH,
 +    PIPE_PATH,
 +    SHM_NAME,
@@ -4461,6 +4645,12 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +
 +
 +@dataclass(slots=True)
++class _PendingSaveGroup:
++    layers: set[int] = field(default_factory=set)
++    streams: dict[int, "torch.Stream"] = field(default_factory=dict)
++
++
++@dataclass(slots=True)
 +class _PrefixSaveBatch:
 +    batch_id: int
 +    io_seq: int
@@ -4468,7 +4658,9 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +    connector_metadata: OdKvStorageConnectorMetadata
 +    block_hashes: list[str]
 +    block_ids: list[int]
-+    slices: list[_XdsSlice] | None = None
++    slices_by_layer_count: dict[int, list[_XdsSlice]] = field(default_factory=dict)
++    pending_groups: dict[int, _PendingSaveGroup] = field(default_factory=dict)
++    pending_lock: threading.Lock = field(default_factory=threading.Lock)
 +
 +
 +class OdKvStorageConnectorWorker:
@@ -5434,13 +5626,17 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +        req_ids: list[str],
 +        layer_idx: int,
 +        connector_metadata: OdKvStorageConnectorMetadata,
++        *,
++        layer_count: int = 1,
 +    ):
-+        self._shared_memory[self._tp_rank] = layer_idx
++        layer_end = layer_idx + layer_count
++        self._shared_memory[self._tp_rank] = layer_end - 1
 +        if self._kv_role != "kv_producer" or not (
 +            self._start_layer <= layer_idx < self._end_layer
 +        ):
 +            return
 +
++        layer_end = min(layer_end, self._end_layer)
 +        early_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
 +        send_early_response = False
 +        with self._pd_progress_lock:
@@ -5448,14 +5644,17 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +                if not connector_metadata.request_meta[req_id].is_last_chunk:
 +                    continue
 +                ready_end = self._pd_ready_layer_end.get(req_id, self._start_layer)
-+                if layer_idx < ready_end:
++                if layer_end <= ready_end:
 +                    continue
 +                if layer_idx > ready_end:
-+                    self._pd_completed_layers.setdefault(req_id, set()).add(layer_idx)
++                    self._pd_completed_layers.setdefault(req_id, set()).update(
++                        range(layer_idx, layer_end)
++                    )
 +                    continue
-+                new_end = layer_idx + 1
++                new_end = layer_end
 +                completed = self._pd_completed_layers.get(req_id)
 +                if completed is not None:
++                    completed.difference_update(range(layer_idx, layer_end))
 +                    while new_end in completed:
 +                        completed.remove(new_end)
 +                        new_end += 1
@@ -5471,7 +5670,7 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +            logger.warning(
 +                "Early response ready for requests %s after layer %s, sending to %s",
 +                req_ids,
-+                layer_idx,
++                layer_end - 1,
 +                path,
 +            )
 +            with zmq_ctx(zmq.DEALER, path) as sock:
@@ -5509,75 +5708,128 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +                    layer_failures,
 +                )
 +
-+    def _wait_for_store_layer(
++    @staticmethod
++    def _record_failed_store_slice(
++        failed_by_layer: dict[int, set[int]],
++        start_layer: int,
++        io_slice: _XdsSlice,
++        results: list[int] | None,
++    ) -> None:
++        if results is not None and (
++            len(results) != len(io_slice.block_ids)
++            or not any(result > 0 for result in results)
++        ):
++            results = None
++        start = 0
++        for relative_layer, _, count in io_slice.runs:
++            end = start + count
++            if results is None:
++                failed = io_slice.block_ids[start:end]
++            else:
++                failed = [
++                    block_id
++                    for block_id, result in zip(
++                        io_slice.block_ids[start:end], results[start:end], strict=True
++                    )
++                    if result > 0
++                ]
++            if failed:
++                failed_by_layer.setdefault(start_layer + relative_layer, set()).update(
++                    failed
++                )
++            start = end
++
++    def _wait_for_store_group(
 +        self,
 +        batch: _PrefixSaveBatch,
-+        layer_idx: int,
++        start_layer: int,
++        end_layer: int,
++        slices: list[_XdsSlice],
 +        submitted: list[WorkerBatchIoMetadata],
-+        end_event: int,
++        events: list[int],
 +    ) -> None:
-+        assert batch.slices is not None
-+        failed_block_ids = []
-+        for io in submitted:
++        failed_by_layer: dict[int, set[int]] = {}
++        for io, io_slice in zip(submitted, slices, strict=False):
 +            try:
-+                ret, result_list = self._storage_interface.xds_wait(
++                ret, results = self._storage_interface.xds_wait(
 +                    io.io_id, io.io_num, self._prefix_io_stream_id
 +                )
 +            except Exception:
-+                logger.exception("put wait failed! io: %s", io.batch_io_name)
-+                failed_block_ids.extend(io.block_id_list)
++                logger.exception("PUT wait failed: io=%s", io.batch_io_name)
++                self._record_failed_store_slice(
++                    failed_by_layer, start_layer, io_slice, None
++                )
 +                continue
 +            if ret != 0:
-+                logger.error(
-+                    "put failed! io: %s, result list: %s", io.batch_io_name, result_list
++                logger.error("PUT failed: io=%s, results=%s", io.batch_io_name, results)
++                self._record_failed_store_slice(
++                    failed_by_layer, start_layer, io_slice, results
 +                )
-+                failed_block_ids.extend(self._failed_io_blocks(io, result_list))
 +
-+        # A failed submission can leave slices without a waitable ID.
-+        for io_slice in batch.slices[len(submitted) :]:
-+            failed_block_ids.extend(io_slice.block_ids)
-+        if (
-+            failed_block_ids
-+            and self._kv_role == "kv_producer"
-+            and self._enable_failure_escape
-+        ):
-+            # Mooncake reads from HBM even when no PUT could wait on this event.
-+            ret = acl.rt.synchronize_event(end_event)
-+            if ret != 0:
-+                raise RuntimeError(f"acl.rt.synchronize_event failed: {ret}")
-+        self._handle_store_failure(
-+            layer_idx, failed_block_ids, batch.connector_metadata
-+        )
++        for io_slice in slices[len(submitted) :]:
++            self._record_failed_store_slice(
++                failed_by_layer, start_layer, io_slice, None
++            )
++
++        if self._kv_role == "kv_producer":
++            if failed_by_layer and self._enable_failure_escape:
++                # The fallback reads HBM directly, including after a failed PUT.
++                for event in events:
++                    ret = acl.rt.synchronize_event(event)
++                    if ret != 0:
++                        raise RuntimeError(f"acl.rt.synchronize_event failed: {ret}")
++            # Make every fallback mapping visible before publishing the group.
++            for layer_idx in range(start_layer, end_layer):
++                self._handle_store_failure(
++                    layer_idx,
++                    sorted(failed_by_layer.get(layer_idx, ())),
++                    batch.connector_metadata,
++                )
 +        self._send_save_complete_layer_to_scheduler(
-+            batch.req_ids, layer_idx, batch.connector_metadata
++            batch.req_ids,
++            start_layer,
++            batch.connector_metadata,
++            layer_count=end_layer - start_layer,
 +        )
 +
-+    def _sync_and_submit_save(
++    @staticmethod
++    def _destroy_save_events(events: list[int]) -> None:
++        for event in events:
++            ret = acl.rt.destroy_event(event)
++            if ret != 0:
++                logger.error(
++                    "acl.rt.destroy_event failed: event=%s, ret=%s", event, ret
++                )
++
++    def _sync_and_submit_save_group(
 +        self,
-+        end_event,
-+        layer_idx: int,
++        events: list[int],
++        start_layer: int,
++        end_layer: int,
 +        batch: _PrefixSaveBatch,
 +    ) -> None:
 +        try:
-+            if batch.slices is None:
-+                batch.slices = self.prepare_xds_input(
-+                    batch.block_hashes, batch.block_ids
++            layer_count = end_layer - start_layer
++            slices = batch.slices_by_layer_count.get(layer_count)
++            if slices is None:
++                slices = self.prepare_xds_input(
++                    batch.block_hashes, batch.block_ids, layer_count=layer_count
 +                )
++                batch.slices_by_layer_count[layer_count] = slices
 +            submitted: list[WorkerBatchIoMetadata] = []
 +            with get_module().stream(self._prefix_io_stream):
 +                try:
-+                    ret = acl.rt.stream_wait_event(
-+                        self._prefix_io_stream.npu_stream, end_event
-+                    )
-+                    if ret != 0:
-+                        raise RuntimeError(f"acl.rt.stream_wait_event failed: {ret}")
++                    for event in events:
++                        ret = acl.rt.stream_wait_event(
++                            self._prefix_io_stream.npu_stream, event
++                        )
++                        if ret != 0:
++                            raise RuntimeError(
++                                f"acl.rt.stream_wait_event failed: {ret}"
++                            )
 +
 +                    for io in self._xds_input(
-+                        batch.slices,
-+                        layer_idx,
-+                        "prefix_save",
-+                        batch.batch_id,
-+                        batch.io_seq,
++                        slices, start_layer, "prefix_save", batch.batch_id, batch.io_seq
 +                    ):
 +                        ret = self._storage_interface.xds_put(
 +                            req_id=io.io_id,
@@ -5595,16 +5847,37 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +                            )
 +                        submitted.append(io)
 +                finally:
-+                    self._wait_for_store_layer(batch, layer_idx, submitted, end_event)
-+
++                    self._wait_for_store_group(
++                        batch, start_layer, end_layer, slices, submitted, events
++                    )
 +        finally:
-+            destroy_ret = acl.rt.destroy_event(end_event)
-+            if destroy_ret != 0:
-+                logger.error(
-+                    "acl.rt.destroy_event failed: event=%s, ret=%s",
-+                    end_event,
-+                    destroy_ret,
-+                )
++            self._destroy_save_events(events)
++
++    def _enqueue_save_group(
++        self,
++        batch: _PrefixSaveBatch,
++        start_layer: int,
++        end_layer: int,
++        streams: Iterable[int],
++    ) -> None:
++        events: list[int] = []
++        try:
++            # One event per stream covers all of its writes for this group.
++            for stream in streams:
++                event, ret = acl.rt.create_event()
++                if ret != 0:
++                    raise RuntimeError(f"acl.rt.create_event failed: {ret}")
++                events.append(event)
++                ret = acl.rt.record_event(event, stream)
++                if ret != 0:
++                    raise RuntimeError(f"acl.rt.record_event failed: {ret}")
++
++            self._save_queue.enqueue(
++                self._sync_and_submit_save_group, events, start_layer, end_layer, batch
++            )
++        except Exception:
++            self._destroy_save_events(events)
++            raise
 +
 +    def save_kv_layer(
 +        self,
@@ -5614,58 +5887,66 @@ index 0000000000000000000000000000000000000000..3745ccd41ca4415ce9beaa3c3498a7c9
 +        connector_metadata: OdKvStorageConnectorMetadata,
 +        **kwargs,
 +    ) -> None:
-+        """Start saving the KV cache of the layer from vLLM's paged buffer
-+        to the connector.
-+
-+        Args:
-+            layer_name (str): the name of the layer.
-+            kv_layer (torch.Tensor): the paged KV buffer of the current
-+                layer in vLLM.
-+            attn_metadata (AttentionMetadata): the attention metadata.
-+            **kwargs: additional arguments for the save operation.
-+        """
-+        if self._kv_role == "kv_consumer":
-+            return
-+
++        """Queue a PUT group when all its local layers have reached the save hook."""
 +        batch = self._save_batch
-+        if batch is None:
++        if batch is None or self._kv_role == "kv_consumer":
 +            return
 +
 +        layer_idx = extract_layer_index(layer_name)
++        layer_end = self._start_layer + self._kv_cache_layer_num
++        if not self._start_layer <= layer_idx < layer_end:
++            return
++
 +        if not batch.block_hashes:
 +            self._send_save_complete_layer_to_scheduler(
 +                batch.req_ids, layer_idx, connector_metadata
 +            )
 +            return
 +
-+        end_event, ret = acl.rt.create_event()
-+        if ret != 0:
-+            raise RuntimeError(f"acl.rt.create_event failed: {ret}")
-+        # acl.rt.record_event needs the raw ACL stream handle, not a torch.npu.Stream object
-+        current_stream = get_module().current_stream()
-+        ret = acl.rt.record_event(end_event, current_stream.npu_stream)
-+        if ret != 0:
-+            acl.rt.destroy_event(end_event)
-+            raise RuntimeError(f"acl.rt.record_event failed: {ret}")
++        group_size = G_PREFIX_SAVE_LAYER_GROUP_SIZE
++        if group_size < 1:
++            raise ValueError("The prefix save layer group size must be positive")
++        local_layer = layer_idx - self._start_layer
++        group_start = self._start_layer + local_layer // group_size * group_size
++        group_end = min(group_start + group_size, layer_end)
++        stream = get_module().current_stream()
 +
-+        self._save_queue.enqueue(
-+            self._sync_and_submit_save, end_event, layer_idx, batch
-+        )
++        with batch.pending_lock:
++            group = batch.pending_groups.get(group_start)
++            if group is None:
++                group = batch.pending_groups[group_start] = _PendingSaveGroup()
++            group.layers.add(layer_idx)
++            group.streams[stream.npu_stream] = stream
++            if len(group.layers) == group_end - group_start:
++                self._enqueue_save_group(batch, group_start, group_end, group.streams)
++                del batch.pending_groups[group_start]
 +
 +    def wait_for_save(self):
-+        """
-+        Block until all the save operations is done. This is called
-+        as the forward context exits to ensure that the async saving
-+        from save_kv_layer is complete before finishing the forward.
-+
-+        This prevents overwrites of paged KV buffer before saving done.
-+        """
-+        # Drain prefetched reads before waiting for writes on the shared stream.
++        """Finish writes before the forward releases the paged KV buffers."""
 +        if self._load_batch is not None:
 +            self._drain_prefetched_loads(self._load_batch)
-+        self._save_queue.join()
-+        self._save_batch = None
-+        self._load_batch = None
++
++        try:
++            batch = self._save_batch
++            if batch is not None:
++                # A forward can end without every registered layer running.
++                # Save only the contiguous runs whose hooks actually ran.
++                with batch.pending_lock:
++                    for group in batch.pending_groups.values():
++                        runs = groupby(
++                            enumerate(sorted(group.layers)),
++                            key=lambda pair: pair[1] - pair[0],
++                        )
++                        for _, run in runs:
++                            layers = [layer_idx for _, layer_idx in run]
++                            self._enqueue_save_group(
++                                batch, layers[0], layers[-1] + 1, group.streams
++                            )
++                    batch.pending_groups.clear()
++        finally:
++            self._save_queue.join()
++            self._save_batch = None
++            self._load_batch = None
 +
 +    def get_finished(
 +        self, finished_req_ids: set[str]
