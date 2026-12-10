@@ -5,7 +5,7 @@ import logging
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
@@ -16,7 +16,6 @@ import numpy as np
 import torch
 import zmq
 import zmq.asyncio
-import traceback
 
 from vllm import envs
 from vllm.config import VllmConfig
@@ -35,6 +34,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
+    extract_layer_index,
 )
 from vllm.distributed.parallel_state import (
     get_pp_group,
@@ -291,21 +293,12 @@ class PullReqMeta:
     layer_idxs: list[int]
     # Set expire time to avoid infinitely sending requests.
     expire_time: float = float("inf")
-    # Designed for one D pairing to multiple P
-    pull_tasks_count: int = 0
 
 
 @dataclass
 class SendBlockMeta:
-    p_req_id: ReqId
-    transfer_id: TransferId
     local_block_ids: list[list[int]]
-    ready: asyncio.Event
     layerwise_actual_transfer_block_idxs: dict[int, list[int]]
-    expire_time: float = float("inf")
-    need_send: int = 0
-    sent: int = 0
-    sending: int = 0
 
 
 class MooncakeConnectorWorkerPlugin:
@@ -382,6 +375,7 @@ class MooncakeConnectorWorkerPlugin:
         self.pp_rank = get_pp_group().rank_in_group
 
         self.kv_caches_base_addr: list[int] = []
+        self._layers_by_cache_addr: dict[int, set[int]] = {}
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
 
@@ -587,7 +581,6 @@ class MooncakeConnectorWorkerPlugin:
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
-        pending_reqs: dict[ReqId, SendBlockMeta] = {}
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
         if meta.remote_tp_rank not in remote_tp_ranks:
             # This D worker does not pair with the P worker.
@@ -624,35 +617,14 @@ class MooncakeConnectorWorkerPlugin:
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
 
-        # 外层控制，不需要内层查看了 TODO: 加一个wait for save / save到最佳层数后向reqs_need_send加东西的方法
-        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
-            if transfer_id not in self.reqs_need_send:
-                # This req is not enqueued in P side yet, create it here.
-                self.reqs_need_send[transfer_id] = SendBlockMeta(
-                    p_req_id="",
-                    transfer_id=transfer_id,
-                    local_block_ids=[],
-                    ready=asyncio.Event(),
-                    layerwise_actual_transfer_block_idxs=dict(),
-                )
-            send_meta = self.reqs_need_send[transfer_id]
-            pending_reqs[d_req_id] = send_meta
-
-        response_status = MooncakeXferResponseStatus.FINISH
-
         ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
-        for d_req_id, send_meta in pending_reqs.items():
-            # del pending_reqs[d_req_id]
-            # Do we still in reqs_need_send (not expired)?
-            if send_meta.transfer_id in self.reqs_need_send:
-                # Mark it sending to avoid expiration.
-                send_meta.sending += 1
-                if not send_meta.need_send:
-                    self.resolve_need_send(send_meta, remote_tp_ranks)
-                ready_reqs.append((d_req_id, send_meta))
+        missing_reqs: list[ReqId] = []
+        for d_req_id, (transfer_id, _) in meta.req_blocks.items():
+            send_meta = self.reqs_need_send.get(transfer_id)
+            if send_meta is None:
+                missing_reqs.append(d_req_id)
             else:
-                # Otherwise (expired, very unlikely), just forget it.
-                logger.warning("Request %s expired before sending on P side.", d_req_id)
+                ready_reqs.append((d_req_id, send_meta))
 
         (
             src_ptrs,
@@ -666,6 +638,9 @@ class MooncakeConnectorWorkerPlugin:
             local_regions,
             remote_regions,
         )
+        if missing_reqs:
+            err_reqs.extend(missing_reqs)
+            err_msg = err_msg or "Producer KV metadata is unavailable"
         err_req_set = set(err_reqs)
         ok_ready_reqs = [
             (d_req_id, send_meta)
@@ -691,44 +666,16 @@ class MooncakeConnectorWorkerPlugin:
                     if err_msg is None
                     else f"{err_msg}; {transfer_err_msg}"
                 )
-                err_reqs = list(err_reqs)
-                for d_req_id, _ in ok_ready_reqs:
-                    err_reqs.append(d_req_id)
-                    err_req_set.add(d_req_id)
+                err_reqs.extend(d_req_id for d_req_id, _ in ok_ready_reqs)
                 ok_ready_reqs = []
 
-        for d_req_id, send_meta in ready_reqs:
-            send_meta.sending -= 1
-
-            if d_req_id in err_req_set:
-                continue
-
-            if max(meta.layer_idxs[d_req_id][1]) == len(self.kv_caches_base_addr) - 1:
-                send_meta.sent += 1
-            if (
-                send_meta.sent == send_meta.need_send
-                and self.reqs_need_send.pop(send_meta.transfer_id, None) is not None
-            ):
-                # self.finished_sending_reqs.add(send_meta.p_req_id)
-                pass
-
         response = MooncakeXferResponse(
-            status=response_status,
+            status=MooncakeXferResponseStatus.FINISH,
             ok_reqs=[d_req_id for d_req_id, _ in ok_ready_reqs] or None,
             err_reqs=err_reqs or None,
             err_msg=err_msg,
         )
         await sock.send_multipart((identity, self._encoder.encode(response)))
-
-    def resolve_need_send(self, send_meta: SendBlockMeta, remote_tp_ranks: list[int]):
-        # Prepare for heterogeneous TP (one P pairs to multiple D)
-        send_meta.need_send = len(remote_tp_ranks)
-        logger.debug(
-            "Mooncake request %s will be served by %d consumer TP workers: %s",
-            send_meta.transfer_id,
-            send_meta.need_send,
-            remote_tp_ranks,
-        )
 
     async def _build_transfer_params(
         self,
@@ -744,6 +691,8 @@ class MooncakeConnectorWorkerPlugin:
         err_reqs: list[ReqId] = []
         err_msg: str | None = None
         remote_session = f"{agent_meta.remote_hostname}:{agent_meta.remote_port}"
+        regions_per_cache = 2 if self.transfer_topo.is_kv_layout_blocks_first else 1
+        registered_layers = set().union(*self._layers_by_cache_addr.values())
 
         for d_req_id, send_meta in ready_reqs:
             _, remote_block_ids_per_group = agent_meta.req_blocks[d_req_id]
@@ -803,18 +752,29 @@ class MooncakeConnectorWorkerPlugin:
             if not local_block_ids:
                 continue
 
-            for layer_idx, (local_region, remote_region) in enumerate(
-                zip(local_regions, remote_regions)
+            requested_layers = set(agent_meta.layer_idxs[d_req_id][1])
+            failed_blocks_by_layer = send_meta.layerwise_actual_transfer_block_idxs
+            if not requested_layers <= registered_layers or not requested_layers <= (
+                failed_blocks_by_layer.keys()
             ):
-                if layer_idx not in agent_meta.layer_idxs[d_req_id][1]:
-                    continue
-
-                need_send_block_idxs = (
-                    send_meta.layerwise_actual_transfer_block_idxs.get(layer_idx, [])
+                err_reqs.append(d_req_id)
+                err_msg = err_msg or "Producer fallback metadata is missing layers"
+                continue
+            for region_idx, (local_region, remote_region) in enumerate(
+                zip(local_regions, remote_regions, strict=True)
+            ):
+                base_addr = self.kv_caches_base_addr[region_idx // regions_per_cache]
+                region_layers = self._layers_by_cache_addr[base_addr] & requested_layers
+                need_send_block_idxs = sorted(
+                    {
+                        block_idx
+                        for layer_idx in region_layers
+                        for block_idx in failed_blocks_by_layer[layer_idx]
+                    }
                 )
                 block_len = len(local_block_ids)
 
-                if len(need_send_block_idxs) == 0:
+                if not need_send_block_idxs:
                     continue
 
                 need_send_local_block_ids = [
@@ -959,11 +919,17 @@ class MooncakeConnectorWorkerPlugin:
         kv_data_lens = []
         seen_base_addresses = []
         self.block_len_per_layer = []
+        self._layers_by_cache_addr.clear()
 
         split_k_and_v = self.transfer_topo.split_k_and_v
         tensor_size_bytes = None
         for layer_name, cache_or_caches in kv_caches.items():
-            cache_list = cache_or_caches if split_k_and_v else [cache_or_caches]
+            layer_idx = extract_layer_index(layer_name)
+            cache_list = (
+                cache_or_caches
+                if split_k_and_v or isinstance(cache_or_caches, (list, tuple))
+                else [cache_or_caches]
+            )
             logger.debug(
                 "registering layer %s with %d cache tensor(s)",
                 layer_name,
@@ -973,6 +939,7 @@ class MooncakeConnectorWorkerPlugin:
             for cache in cache_list:
                 self._log_debug_cache_registration(layer_name, cache)
                 base_addr = cache.data_ptr()
+                self._layers_by_cache_addr.setdefault(base_addr, set()).add(layer_idx)
                 if base_addr in seen_base_addresses:
                     continue
 
@@ -1026,8 +993,10 @@ class MooncakeConnectorWorkerPlugin:
         self,
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
-    ):
+    ) -> set[ReqId]:
         req_ids = set(pull_metas)
+        acknowledged: set[ReqId] = set()
+        failed: set[ReqId] = set()
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
             remote_port=self.rpc_port,
@@ -1072,41 +1041,22 @@ class MooncakeConnectorWorkerPlugin:
                             req_ids,
                             response.err_msg,
                         )
-                        return
-                    self.process_pulling_result(response, pull_metas)
+                        return req_ids
+                    acknowledged.update(response.ok_reqs or ())
+                    if response.err_reqs:
+                        failed.update(response.err_reqs)
+                        logger.error(
+                            "pulling kv_caches for %s failed: %s",
+                            response.err_reqs,
+                            response.err_msg,
+                        )
                     if response.status == MooncakeXferResponseStatus.FINISH:
-                        break
+                        return (req_ids - acknowledged) | (failed & req_ids)
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
             logger.error("MooncakeXferMetadata transfer failed for %s: %s", req_ids, e)
-            return
-
-    def process_pulling_result(
-        self,
-        response: MooncakeXferResponse,
-        pull_metas: dict[ReqId, PullReqMeta],
-    ):
-        ok_reqs: list[ReqId] = response.ok_reqs or []
-
-        for req_id in ok_reqs:
-            pull_meta = pull_metas[req_id]
-            # No race because we are in async loop.
-            pull_meta.pull_tasks_count -= 1
-            if pull_meta.pull_tasks_count == 0:
-                # 这里没必要了，在外层的finish recving加就行
-                # self.finished_recving_reqs.add(pull_meta.d_req_id)
-                pass
-
-        if ok_reqs:
-            logger.debug("pulling kv_caches for %s finished", ok_reqs)
-
-        if response.err_reqs:
-            logger.error(
-                "pulling kv_caches for %s failed: %s",
-                response.err_reqs,
-                response.err_msg,
-            )
+        return req_ids
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         url = remote_bootstrap_addr + "/query"
@@ -1131,83 +1081,97 @@ class MooncakeConnectorWorkerPlugin:
                 remote_bootstrap_addr,
                 e,
             )
+        finally:
+            self._pending_bootstrap_queries.pop(remote_bootstrap_addr).set()
 
-        # Always notify others regardless of connection success or failure.
-        self._pending_bootstrap_queries[remote_bootstrap_addr].set()
-        del self._pending_bootstrap_queries[remote_bootstrap_addr]
-
-    def receive_kv(
+    async def receive_kv(
         self,
         remote_engine_id: EngineId,
         pull_metas: dict[ReqId, PullReqMeta],
-    ):
+    ) -> set[ReqId]:
+        if remote_engine_id not in self._remote_agents:
+            remote_bootstrap_addr = next(
+                iter(pull_metas.values())
+            ).remote_bootstrap_addr
+            pending = self._pending_bootstrap_queries.get(remote_bootstrap_addr)
+            if pending is None:
+                self._pending_bootstrap_queries[remote_bootstrap_addr] = asyncio.Event()
+                await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
+            else:
+                await pending.wait()
+
+            if remote_engine_id not in self._remote_agents:
+                logger.error(
+                    "Failed to find remote engine_id %s from bootstrap server %s",
+                    remote_engine_id,
+                    remote_bootstrap_addr,
+                )
+                return set(pull_metas)
+
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(
             self._tp_size[remote_engine_id]
         )
-        count = len(remote_tp_ranks)
         logger.debug(
             "Receiving Mooncake KV for engine %s from producer TP ranks %s",
             remote_engine_id,
             remote_tp_ranks,
         )
-        for pull_meta in pull_metas.values():
-            pull_meta.pull_tasks_count = count
-        for remote_tp_rank in remote_tp_ranks:
-            worker_addr = self._remote_agents[remote_engine_id][remote_tp_rank][0]
-            asyncio.create_task(
-                self.receive_kv_from_single_worker(worker_addr, pull_metas)
-            )
-
-    async def handle_new_engine_id(
-        self,
-        remote_engine_id: EngineId,
-        pull_metas: dict[ReqId, PullReqMeta],
-    ):
-        remote_bootstrap_addr = next(iter(pull_metas.values())).remote_bootstrap_addr
-        if remote_bootstrap_addr not in self._pending_bootstrap_queries:
-            self._pending_bootstrap_queries[remote_bootstrap_addr] = asyncio.Event()
-            await self._connect_to_prefiller_bootstrap(remote_bootstrap_addr)
-        else:
-            await self._pending_bootstrap_queries[remote_bootstrap_addr].wait()
-
-        if remote_engine_id not in self._remote_agents:
-            logger.error(
-                "Failed to find remote engine_id %s from bootstrap server %s",
-                remote_engine_id,
-                remote_bootstrap_addr,
-            )
-            return
-
-        self.receive_kv(remote_engine_id, pull_metas)
+        worker_addrs = [
+            self._remote_agents[remote_engine_id][tp_rank][self.pp_rank]
+            for tp_rank in remote_tp_ranks
+        ]
+        if not worker_addrs:
+            return set(pull_metas)
+        results = await asyncio.gather(
+            *(
+                self.receive_kv_from_single_worker(addr, pull_metas)
+                for addr in worker_addrs
+            ),
+            return_exceptions=True,
+        )
+        failed: set[ReqId] = set()
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error(
+                    "Mooncake transfer from %s failed: %s", remote_engine_id, result
+                )
+                failed.update(pull_metas)
+            else:
+                failed.update(result)
+        return failed
 
     async def _start_load_kv(
         self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
-    ):
-        for remote_engine_id, pull_metas in reqs_to_recv.items():
-            if remote_engine_id not in self._remote_agents:
-                asyncio.create_task(
-                    self.handle_new_engine_id(remote_engine_id, pull_metas)
+    ) -> set[ReqId]:
+        groups = [(engine, metas) for engine, metas in reqs_to_recv.items() if metas]
+        results = await asyncio.gather(
+            *(self.receive_kv(engine, metas) for engine, metas in groups),
+            return_exceptions=True,
+        )
+        failed: set[ReqId] = set()
+        for (engine, metas), result in zip(groups, results, strict=True):
+            if isinstance(result, BaseException):
+                logger.error(
+                    "Mooncake receive for engine %s failed: %s", engine, result
                 )
+                failed.update(metas)
             else:
-                self.receive_kv(remote_engine_id, pull_metas)
+                failed.update(result)
+        return failed
 
-    def start_load_kv(self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]):
+    def start_load_kv(
+        self, reqs_to_recv: dict[EngineId, dict[ReqId, PullReqMeta]]
+    ) -> Future[set[ReqId]]:
+        """Return failed request IDs after all requested fallback copies settle."""
         if not self.is_kv_producer and reqs_to_recv:
-            future = asyncio.run_coroutine_threadsafe(
+            return asyncio.run_coroutine_threadsafe(
                 self._start_load_kv(reqs_to_recv), self.receiver_loop
             )
-            try:
-                res = future.result()  # 阻塞等待 1 秒，res 的值是 None
-            except Exception as e:
-                bt = traceback.print_exc()
-                logger.error(f"mooncake load kv error: {e}, bt: {bt}")
-
-        # if not self.is_kv_consumer and (
-        #     metadata.reqs_to_send or metadata.reqs_not_processed
-        # ):
-        #     asyncio.run_coroutine_threadsafe(
-        #         self.record_send_reqs(metadata), self.sender_loop
-        #     )
+        future: Future[set[ReqId]] = Future()
+        future.set_result(
+            {req_id for metas in reqs_to_recv.values() for req_id in metas}
+        )
+        return future
 
     def _producer_cache_is_replicated(self) -> bool:
         return self.transfer_topo.local_replicates_kv_cache
@@ -1257,20 +1221,16 @@ class MooncakeConnectorWorkerPlugin:
 
     # called when need to update
     def update_need_send(self, req_id, block_ids, layer_idx, error_block_idxs):
-        if req_id not in self.reqs_need_send.keys():
-            self.reqs_need_send[req_id] = SendBlockMeta(
-                p_req_id=req_id,
-                transfer_id=req_id,
-                local_block_ids=[block_ids],
-                ready=asyncio.Event(),
-                layerwise_actual_transfer_block_idxs=dict(),
-            )
-        if self.reqs_need_send[req_id].p_req_id == "":
-            self.reqs_need_send[req_id].p_req_id = req_id
-            self.reqs_need_send[req_id].local_block_ids = [block_ids]
-        self.reqs_need_send[req_id].layerwise_actual_transfer_block_idxs[layer_idx] = (
-            error_block_idxs
-        )
+        send_meta = self.reqs_need_send.get(req_id)
+        if send_meta is None:
+            send_meta = SendBlockMeta([block_ids], {})
+            self.reqs_need_send[req_id] = send_meta
+        send_meta.local_block_ids = [block_ids]
+        send_meta.layerwise_actual_transfer_block_idxs[layer_idx] = error_block_idxs
+
+    def finish_sending(self, transfer_id: TransferId) -> None:
+        """Release source metadata after the decode worker acknowledges completion."""
+        self.reqs_need_send.pop(transfer_id, None)
 
 
 def group_concurrent_contiguous(

@@ -6,6 +6,7 @@ import threading
 from collections.abc import Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from itertools import groupby
 from multiprocessing.shared_memory import SharedMemory
 from typing import TYPE_CHECKING, Optional
 
@@ -17,6 +18,7 @@ from vllm.config.vllm import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
     G_BATCH_IO_ACCEPTABLE_LENGTH,
     G_BEST_LAYER_RATE,
+    G_PREFIX_LOAD_LAYER_GROUP_SIZE,
     G_STORAGE_ACCEPTABLE_LENGTH,
     PIPE_PATH,
     SHM_NAME,
@@ -72,9 +74,20 @@ class _XdsSlice:
     block_ids: list[int] = field(default_factory=list)
     hbm_offsets: list[int] = field(default_factory=list)
     lengths: list[int] = field(default_factory=list)
-    # Each run contains (fragment index, descriptor count).
-    runs: list[tuple[int, int]] = field(default_factory=list)
+    # Each run contains (relative layer, fragment index, descriptor count).
+    runs: list[tuple[int, int, int]] = field(default_factory=list)
     block_keys: list["BlockKey"] | None = None
+
+
+@dataclass(slots=True)
+class _PrefixLoadGroup:
+    start_layer: int
+    end_layer: int
+    # None marks the end of submission, including after a partial failure.
+    submissions: queue.SimpleQueue[
+        tuple[WorkerBatchIoMetadata, torch.cuda.Event | None] | None
+    ] = field(default_factory=queue.SimpleQueue)
+    error: Exception | None = None
 
 
 @dataclass(slots=True)
@@ -83,14 +96,9 @@ class _PrefixLoadBatch:
     io_seq: int
     block_hashes: list[str]
     block_ids: list[int]
-    ready: threading.Condition = field(default_factory=threading.Condition)
-    slices: list[_XdsSlice] | None = None
-    # Preserve submission order when draining layers whose wait hooks were skipped.
-    pending_layers: dict[int, None] = field(default_factory=dict)
-    submitted: collections.defaultdict[
-        int, collections.deque[tuple[WorkerBatchIoMetadata, torch.cuda.Event | None]]
-    ] = field(default_factory=lambda: collections.defaultdict(collections.deque))
-    layer_waits: dict[int, Future[None]] = field(default_factory=dict)
+    slices_by_layer_count: dict[int, list[_XdsSlice]] = field(default_factory=dict)
+    wait_lock: threading.Lock = field(default_factory=threading.Lock)
+    group: _PrefixLoadGroup | None = None
     error: Exception | None = None
 
 
@@ -221,19 +229,10 @@ class OdKvStorageConnectorWorker:
                 "pd_listen_port", 42343
             )
         )
-        ready_event: threading.Event = threading.Event()
-        self._decode_layer_request_listener_t: threading.Thread = threading.Thread(
-            target=self._decode_layer_request_listener,
-            args=(ready_event,),
-            daemon=True,
-            name="decode_layer_request_listener",
-        )
-        self._decode_layer_request_listener_t.start()
-        ready_event.wait()  # Wait for listener ZMQ socket to be ready.
-
-        self._req_complete_layer_num: dict[str, int] = collections.defaultdict(
-            int
-        )  # str, int
+        self._pd_progress_lock = threading.Lock()
+        self._pd_ready_layer_end: dict[str, int] = {}
+        self._pd_completed_layers: dict[str, set[int]] = {}
+        self._pd_finished_req_ids: set[str] = set()
         self._req_send_finish_set: set[str] = set()
 
         # for async layer load
@@ -260,8 +259,50 @@ class OdKvStorageConnectorWorker:
                 MooncakeConnectorWorkerPlugin(self._vllm_config, self._engine_id)
             )
 
+        ready_event = threading.Event()
+        self._decode_layer_request_listener_t = threading.Thread(
+            target=self._decode_layer_request_listener,
+            args=(ready_event,),
+            daemon=True,
+            name="decode_layer_request_listener",
+        )
+        self._decode_layer_request_listener_t.start()
+        ready_event.wait()
+
+    def _pd_layer_progress(self, request: PdDisaggRequest) -> PdDisaggResponse:
+        ready_layers = []
+        failed_blocks = []
+        with self._pd_progress_lock:
+            for transfer_id, cursor in zip(
+                request.transfer_id, request.layer_id, strict=True
+            ):
+                ready_end = self._pd_ready_layer_end.get(transfer_id, self._start_layer)
+                ready_layers.append(ready_end)
+                failures = self._store_failure_block_ids.get(transfer_id, {})
+                failed_blocks.append(
+                    [
+                        list(failures.get(layer_idx, ()))
+                        for layer_idx in range(cursor, ready_end)
+                    ]
+                )
+                if cursor == ready_end == self._end_layer:
+                    # D acknowledges completion only after filling the final group.
+                    if self._enable_failure_escape:
+                        self._mooncake_plugin.finish_sending(transfer_id)
+                    self._store_failure_block_ids.pop(transfer_id, None)
+                    self._pd_ready_layer_end.pop(transfer_id, None)
+                    self._pd_completed_layers.pop(transfer_id, None)
+                    self._req_send_finish_set.add(transfer_id)
+
+        return PdDisaggResponse(
+            request.req_id,
+            request.transfer_id,
+            layer_id=ready_layers,
+            store_failed_block_idxs=failed_blocks,
+        )
+
     def _decode_layer_request_listener(self, ready_event: threading.Event):
-        """Background thread for getting new Mooncake handshakes."""
+        """Publish the available PD layers and handle D's terminal acknowledgment."""
 
         host: str = self._pd_listen_host
         port: int = (
@@ -283,43 +324,14 @@ class OdKvStorageConnectorWorker:
                 identity, _, metadata_bytes = sock.recv_multipart()
                 packet = PdDisaggRequest.from_bytes(metadata_bytes)
 
-                new_layers = []
-                failed_block_ids = []
-                for transfer_id, complete_layer_num in zip(
-                    packet.transfer_id, packet.layer_id
-                ):
-                    full_layer_num = self._end_layer
-                    new_layer_num = (
-                        self._req_complete_layer_num.get(
-                            transfer_id, full_layer_num - 1
-                        )
-                        + 1
-                    )
-                    # if new_layer_num == self._kv_cache_layer_num:
-                    #     self._req_complete_layer_num.pop(req_id, None)
-                    new_layers.append(new_layer_num)
-                    layer_failed_block_idxs = [
-                        self._store_failure_block_ids[transfer_id][layer_idx]
-                        for layer_idx in range(complete_layer_num, new_layer_num)
-                    ]
-                    failed_block_ids.append(layer_failed_block_idxs)
+                response = self._pd_layer_progress(packet)
+                sock.send_multipart((identity, b"", response.to_bytes()))
 
-                    # del
-                    if new_layer_num == self._end_layer:
-                        self._store_failure_block_ids.pop(transfer_id, None)
-                        self._req_send_finish_set.add(transfer_id)
-
-                reponse_packet = PdDisaggResponse(
-                    packet.req_id,
-                    packet.transfer_id,
-                    layer_id=new_layers,
-                    store_failed_block_idxs=failed_block_ids,
-                )
-                sock.send_multipart((identity, b"", reponse_packet.to_bytes()))
-
-                # del send finish
                 logger.info(
-                    f"rank {self._tp_rank} req {packet.req_id} send back layer num {new_layers}"
+                    "rank %s req %s send back layer num %s",
+                    self._tp_rank,
+                    packet.req_id,
+                    response.layer_id,
                 )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
@@ -421,22 +433,86 @@ class OdKvStorageConnectorWorker:
 
         return
 
+    @staticmethod
+    def _failed_io_blocks(
+        io: WorkerBatchIoMetadata, results: list[int] | None
+    ) -> set[int]:
+        if results is not None and len(results) == io.io_num:
+            failed = {
+                block_id
+                for block_id, result in zip(io.block_id_list, results, strict=True)
+                if result > 0
+            }
+            if failed:
+                return failed
+        return set(io.block_id_list)
+
     def _read_blocks_wait_task(
         self, io_metadata_list: list[WorkerBatchIoMetadata], stream_idx: int
-    ) -> None:
-        for io_metadata in io_metadata_list:
-            ret, result_list = self._storage_interface.xds_wait(
-                io_metadata.io_id,
-                io_metadata.io_num,
-                self._pd_async_load_stream_id[stream_idx],
+    ) -> set[int]:
+        failed_blocks: set[int] = set()
+        for io in io_metadata_list:
+            ret, results = self._storage_interface.xds_wait(
+                io.io_id, io.io_num, self._pd_async_load_stream_id[stream_idx]
             )
             if ret != 0:
                 logger.error(
-                    f"async read failed! io: {io_metadata.batch_io_name}, result_list: {result_list}"
+                    "PD GET failed: io=%s, results=%s", io.batch_io_name, results
                 )
-                fail_idx = [index for index, val in enumerate(result_list) if val > 0]
-                failed_block_ids = [io_metadata.block_id_list[i] for i in fail_idx]
-                self._load_failure_block_ids.update(failed_block_ids)
+                failed_blocks.update(self._failed_io_blocks(io, results))
+        return failed_blocks
+
+    def _pd_group_xds_input(
+        self,
+        resource: PdDisaggWorkerReqResource,
+        group_end: int,
+        batch_id: int,
+        io_seq: int,
+    ) -> tuple[list[WorkerBatchIoMetadata], list[int], set[int]]:
+        reads: list[WorkerBatchIoMetadata] = []
+        fallback_layers: list[int] = []
+        fallback_blocks: set[int] = set()
+        block_count = len(resource.block_ids)
+        if not block_count:
+            return reads, fallback_layers, fallback_blocks
+
+        def failed_indices(layer_idx: int) -> tuple[int, ...]:
+            # The producer reports failures relative to the end of its block
+            # list. The consumer only owns the suffix that missed its cache.
+            return tuple(
+                idx + block_count
+                for idx in resource.layer_failed_block_idx[
+                    layer_idx - self._start_layer
+                ]
+                if -block_count <= idx < 0
+            )
+
+        layers = range(resource.local_complete_layer_num, group_end)
+        for indices, matching_layers in groupby(layers, key=failed_indices):
+            layer_group = list(matching_layers)
+            failed = set(indices)
+            if failed:
+                fallback_layers.extend(layer_group)
+                fallback_blocks.update(resource.block_ids[idx] for idx in failed)
+                hashes = [
+                    block_hash
+                    for idx, block_hash in enumerate(resource.block_hashes)
+                    if idx not in failed
+                ]
+                block_ids = [
+                    block_id
+                    for idx, block_id in enumerate(resource.block_ids)
+                    if idx not in failed
+                ]
+            else:
+                hashes, block_ids = resource.block_hashes, resource.block_ids
+            slices = self.prepare_xds_input(
+                hashes, block_ids, layer_count=len(layer_group)
+            )
+            reads.extend(
+                self._xds_input(slices, layer_group[0], "async_load", batch_id, io_seq)
+            )
+        return reads, fallback_layers, fallback_blocks
 
     def _read_blocks(
         self,
@@ -446,255 +522,158 @@ class OdKvStorageConnectorWorker:
         wait_queue: queue.Queue,
         io_seq: int,
     ) -> None:
-        # logger.info(f"start to async load request: {metas}")
-        request_num = len(metas)
-        req_id_set = set()
-        req_batch_ids: dict[str, int] = {}
-
+        resources: dict[str, PdDisaggWorkerReqResource] = {}
+        req_metas = dict(metas)
+        req_batch_ids = {
+            request_id: self._storage_interface._str_to_int_id(request_id)
+            for request_id in req_metas
+        }
         for request_id, meta in metas:
-            req_batch_ids[request_id] = self._storage_interface._str_to_int_id(
-                request_id
+            resource = PdDisaggWorkerReqResource(
+                block_ids=meta.local_block_ids,
+                block_hashes=meta.remote_block_hashes,
+                local_complete_layer_num=self._start_layer,
+                remote_complete_layer_num=self._start_layer,
+                layer_failed_block_idx=[],
+                reported=False,
+                transfer_id=meta.transfer_id,
+                remote_bootstrap_addr=meta.remote_bootstrap_addr,
             )
-            if (
-                request_id
-                not in self._recv_pd_resource_tracker.request_resources.keys()
-            ):
-                self._recv_pd_resource_tracker.request_resources[request_id] = (
-                    PdDisaggWorkerReqResource(
-                        block_ids=meta.local_block_ids,
-                        block_hashes=meta.remote_block_hashes,
-                        local_complete_layer_num=self._start_layer,
-                        # remote_complete_layer_num=meta.remote_complete_layer_num,
-                        remote_complete_layer_num=self._start_layer,  # we make this to let worker get newest prefill result
-                        layer_failed_block_idx=[],
-                        reported=False,
-                        transfer_id=meta.transfer_id,
-                        remote_bootstrap_addr=meta.remote_bootstrap_addr,
-                    )
+            resources[request_id] = resource
+            self._recv_pd_resource_tracker.request_resources[request_id] = resource
+
+        stream = self._pd_async_load_stream[stream_idx]
+        stream_id = self._pd_async_load_stream_id[stream_idx]
+        # The early response starts polling. Only the producer worker's
+        # frontier and failure map authorize reading from this PP shard.
+        with get_module().stream(stream), zmq_ctx(zmq.REQ, path) as sock:
+            while resources:
+                pending = []
+                group_ends: dict[str, int] = {}
+                fallback_requests: dict[str, dict[str, PullReqMeta]] = (
+                    collections.defaultdict(dict)
                 )
-            req_id_set.add(request_id)
+                fallback_blocks: dict[str, set[int]] = {}
 
-        if self._tp_rank == 0:
-            for request_id in req_id_set:
-                logger.info(
-                    "[OD] pull start io_seq=%s path=%s req_id=%s batch_id=%s",
-                    io_seq,
-                    path,
-                    request_id,
-                    req_batch_ids[request_id],
-                )
-
-        # TODO: retry
-        # single_retry_deley_time = 0.001
-        # retry_stat = collections.defaultdict(lambda: (0, 0, 0)) # retry_times, last_retried, previopus_layer
-
-        with get_module().stream(self._pd_async_load_stream[stream_idx]):
-            while req_id_set:
-                requests_read_new_layer = []
-                input_param_arr: list[WorkerBatchIoMetadata] = []
-                requests_transfer_layer = dict()
-
-                for request_id in req_id_set:
-                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
-                        request_id, None
-                    )
-                    if req_resource is None:
-                        # double check for abnormal
-                        # in past versions the cycle begins with "for request_id, meta in metas:"
-                        # when request in metas are in different states, req_resource can be removed and visited again.
+                for request_id, resource in resources.items():
+                    start_layer = resource.local_complete_layer_num
+                    if start_layer == resource.remote_complete_layer_num:
                         continue
-                    if (
-                        req_resource.local_complete_layer_num
-                        != req_resource.remote_complete_layer_num
-                    ):
-                        requests_read_new_layer.append(request_id)
-                        requests_transfer_layer[request_id] = list(
-                            range(
-                                req_resource.local_complete_layer_num,
-                                req_resource.remote_complete_layer_num,
-                            )
-                        )
-                    for idx in range(
-                        req_resource.local_complete_layer_num,
-                        req_resource.remote_complete_layer_num,
-                    ):
-                        length = len(req_resource.block_hashes)
-                        failed_idxs = req_resource.layer_failed_block_idx[idx]
-                        filtered_block_hashes = [
-                            req_resource.block_hashes[i]
-                            for i in range(0, length)
-                            if i - length not in failed_idxs
-                        ]
-                        filtered_block_ids = [
-                            req_resource.block_ids[i]
-                            for i in range(0, length)
-                            if i - length not in failed_idxs
-                        ]
-                        slices = self.prepare_xds_input(
-                            filtered_block_hashes,
-                            filtered_block_ids,
-                            cache_block_keys=False,
-                        )
-                        input_param_arr.extend(
-                            self._layer_xds_input(
-                                slices,
-                                idx,
-                                "async_load",
-                                req_batch_ids[request_id],
-                                io_seq,
-                            )
-                        )
-
-                wait_futures = []
-                submit_error = None
-
-                try:
-                    for io_metadata in input_param_arr:
-                        self._storage_interface.xds_get(
-                            req_id=io_metadata.io_id,
-                            mr_id_list=io_metadata.mr_id_list,
-                            block_hash_list=io_metadata.block_hash_list,
-                            hbm_addr_list=io_metadata.hbm_addr_list,
-                            storage_offset_list=io_metadata.storage_offset_list,
-                            length_list=io_metadata.length_list,
-                            stream_id=self._pd_async_load_stream_id[stream_idx],
-                            block_key_list=io_metadata.block_key_list,
-                        )
-
-                        future = Future()
-                        wait_queue.put(([io_metadata], future))
-                        wait_futures.append(future)
-
-                    # here we plugin mooncake transfer
-                    if self._enable_failure_escape:
-                        engine_id = metas[0][1].remote_engine_id
-                        pull_req_meta_dict = dict()
-                        for request_id in req_id_set:
-                            if request_id not in requests_transfer_layer.keys():
-                                continue
-                            req_resource = (
-                                self._recv_pd_resource_tracker.request_resources.get(
-                                    request_id, None
-                                )
-                            )
-                            pull_req_meta_dict[request_id] = PullReqMeta(
-                                d_req_id=request_id,
-                                transfer_id=req_resource.transfer_id,
-                                local_block_ids=[req_resource.block_ids],
-                                remote_engine_id=engine_id,
-                                remote_bootstrap_addr=req_resource.remote_bootstrap_addr,
-                                layer_idxs=requests_transfer_layer[request_id],
-                            )
-                        if len(pull_req_meta_dict) > 0:
-                            self._mooncake_plugin.start_load_kv(
-                                {engine_id: pull_req_meta_dict}
-                            )
-                except Exception as exc:
-                    submit_error = exc
-
-                # submit wait task
-
-                # logger.info(f"rank {self._tp_rank} start wait read")
-                # self._read_blocks_wait_task(input_param_arr_flatten, stream_idx)
-                # logger.info(f"rank {self._tp_rank} end wait read")
-
-                # OD_DEBUG
-                # 提交阶段结束后，才等待本轮全部结果。
-                # 某个 Future 抛异常时，也继续收集其他已入队 batch 的结果。
-                wait_errors = []
-                for future in wait_futures:
+                    group_end = min(
+                        start_layer + G_PREFIX_LOAD_LAYER_GROUP_SIZE,
+                        resource.remote_complete_layer_num,
+                    )
+                    group_ends[request_id] = group_end
                     try:
-                        future.result()
-                    except Exception as exc:
-                        wait_errors.append(exc)
+                        reads, fallback_layers, failed_blocks = (
+                            self._pd_group_xds_input(
+                                resource, group_end, req_batch_ids[request_id], io_seq
+                            )
+                        )
+                        for io in reads:
+                            self._storage_interface.xds_get(
+                                req_id=io.io_id,
+                                mr_id_list=io.mr_id_list,
+                                block_hash_list=io.block_hash_list,
+                                hbm_addr_list=io.hbm_addr_list,
+                                storage_offset_list=io.storage_offset_list,
+                                length_list=io.length_list,
+                                stream_id=stream_id,
+                                block_key_list=io.block_key_list,
+                            )
+                            future: Future[set[int]] = Future()
+                            wait_queue.put(([io], future))
+                            pending.append((resource, io, future))
+                    except Exception:
+                        logger.exception("PD GET submission failed for %s", request_id)
+                        resource.failed_block_ids.update(resource.block_ids)
+                        continue
 
-                for exc in wait_errors:
-                    logger.error("XDS wait failed: %r", exc)
+                    if fallback_layers:
+                        if self._enable_failure_escape:
+                            engine_id = req_metas[request_id].remote_engine_id
+                            fallback_blocks[request_id] = failed_blocks
+                            fallback_requests[engine_id][request_id] = PullReqMeta(
+                                d_req_id=request_id,
+                                transfer_id=resource.transfer_id,
+                                local_block_ids=[resource.block_ids],
+                                remote_engine_id=engine_id,
+                                remote_bootstrap_addr=resource.remote_bootstrap_addr,
+                                layer_idxs=fallback_layers,
+                            )
+                        else:
+                            resource.failed_block_ids.update(failed_blocks)
 
-                if submit_error is not None:
-                    raise submit_error
-                if wait_errors:
-                    raise wait_errors[0]
+                fallback_future = None
+                fallback_failed = set(fallback_blocks)
+                if fallback_requests:
+                    try:
+                        fallback_future = self._mooncake_plugin.start_load_kv(
+                            fallback_requests
+                        )
+                    except Exception:
+                        logger.exception("PD Mooncake fallback could not start")
 
-                for request_id in requests_read_new_layer:
-                    self._recv_pd_resource_tracker.request_resources[
-                        request_id
-                    ].local_complete_layer_num = (
-                        self._recv_pd_resource_tracker.request_resources[
-                            request_id
-                        ].remote_complete_layer_num
+                # Reap every accepted GET before advancing the cursor, even if
+                # another slice or the fallback failed.
+                for resource, io, future in pending:
+                    try:
+                        resource.failed_block_ids.update(future.result())
+                    except Exception:
+                        logger.exception("PD GET wait failed: io=%s", io.batch_io_name)
+                        resource.failed_block_ids.update(io.block_id_list)
+                if fallback_future is not None:
+                    try:
+                        fallback_failed = fallback_future.result()
+                    except Exception:
+                        logger.exception("PD Mooncake fallback failed")
+                for request_id in fallback_failed:
+                    resources[request_id].failed_block_ids.update(
+                        fallback_blocks[request_id]
                     )
+
+                for request_id, group_end in group_ends.items():
+                    resources[request_id].local_complete_layer_num = group_end
+
+                queries = {
+                    request_id: resource
+                    for request_id, resource in resources.items()
+                    if resource.local_complete_layer_num
+                    == resource.remote_complete_layer_num
+                }
+                if not queries:
+                    continue
+
+                request = PdDisaggRequest(
+                    req_id=list(queries),
+                    transfer_id=[res.transfer_id for res in queries.values()],
+                    layer_id=[res.local_complete_layer_num for res in queries.values()],
+                )
+                sock.send(request.to_bytes())
+                response = PdDisaggResponse.from_bytes(sock.recv())
+                if (
+                    response.req_id != request.req_id
+                    or response.transfer_id != request.transfer_id
+                ):
+                    raise RuntimeError("PD layer response does not match the request")
+                for request_id, frontier, failures in zip(
+                    response.req_id,
+                    response.layer_id,
+                    response.store_failed_block_idxs,
+                    strict=True,
+                ):
+                    resource = queries[request_id]
+                    cursor = resource.local_complete_layer_num
                     if (
-                        self._recv_pd_resource_tracker.request_resources[
-                            request_id
-                        ].local_complete_layer_num
-                        == self._end_layer
+                        not cursor <= frontier <= self._end_layer
+                        or len(failures) != frontier - cursor
                     ):
-                        req_id_set.remove(request_id)
-
-                # send request to prefill
-                query_req_ids = []
-                query_transfer_ids = []
-                query_layer_nums = []
-                for request_id in req_id_set:
-                    # TODO: retry
-                    # if self._recv_pd_resource_tracker.request_resources[request_id].local_complete_layer_num == retry_stat[request_id][2]:
-                    #     # case: last == this, retry involved
-                    #     if time.perf_counter() - retry_stat[request_id][1] <= single_retry_deley_time * retry_stat[request_id][0]:
-                    #         # not ready for query
-                    #         continue
-                    req_resource = self._recv_pd_resource_tracker.request_resources.get(
-                        request_id, None
-                    )
-                    query_req_ids.append(request_id)
-                    query_transfer_ids.append(req_resource.transfer_id)
-                    query_layer_nums.append(
-                        self._recv_pd_resource_tracker.request_resources[
-                            request_id
-                        ].local_complete_layer_num
-                    )
-
-                with zmq_ctx(zmq.REQ, path) as sock:
-                    request = PdDisaggRequest(
-                        req_id=query_req_ids,
-                        transfer_id=query_transfer_ids,
-                        layer_id=query_layer_nums,
-                    )
-                    pay_load = request.to_bytes()
-                    sock.send(pay_load)
-                    if self._tp_rank == 0:
-                        logger.info(
-                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} send query"
-                        )
-                    resp_data = sock.recv()
-                    response = PdDisaggResponse.from_bytes(resp_data)
-                    if self._tp_rank == 0:
-                        logger.info(
-                            f"[OD] rank {self._tp_rank} reqs {query_req_ids} get result {response.layer_id}"
-                        )
-
-                    for idx in range(0, len(response.req_id)):
-                        self._recv_pd_resource_tracker.request_resources[
-                            response.req_id[idx]
-                        ].remote_complete_layer_num = response.layer_id[idx]
-                        self._recv_pd_resource_tracker.request_resources[
-                            response.req_id[idx]
-                        ].layer_failed_block_idx.extend(
-                            response.store_failed_block_idxs[idx]
-                        )
-
-                        # TODO: retry
-                        # # update retry
-                        # if retry_stat[idx][2] == response.layer_id[idx]:
-                        #     # plus retry
-                        #     retry_stat[idx][0] += 1
-                        #     retry_stat[idx][1] = time.perf_counter()
-                        # else:
-                        #     # clear retry
-                        #     retry_stat[idx][0] = 0
-                        #     retry_stat[idx][2] = response.layer_id[idx]
-            if self._tp_rank == 0:
-                logger.info(f"[OD] {path} finish recving")
+                        raise RuntimeError("Invalid PD layer frontier or failure rows")
+                    resource.remote_complete_layer_num = frontier
+                    resource.layer_failed_block_idx.extend(failures)
+                    if cursor == self._end_layer:
+                        resource.acknowledged = True
+                        resources.pop(request_id)
 
     def group_kv_pull(self, metadata: OdKvStorageConnectorMetadata):
         kv_pulls = collections.defaultdict(list)
@@ -723,6 +702,8 @@ class OdKvStorageConnectorWorker:
         grouped_req = self.group_kv_pull(connector_metadata)
         if not grouped_req:
             return
+        if G_PREFIX_LOAD_LAYER_GROUP_SIZE < 1:
+            raise ValueError("The prefix load layer group size must be positive")
 
         context, ret = acl.rt.get_context()
         if ret != 0:
@@ -743,11 +724,13 @@ class OdKvStorageConnectorWorker:
                                 f"set wait thread ACL context failed: ret={ret}"
                             )
 
-                        self._read_blocks_wait_task(io_metadata_list, stream_idx)
+                        failed_blocks = self._read_blocks_wait_task(
+                            io_metadata_list, stream_idx
+                        )
                     except Exception as exc:
                         future.set_exception(exc)
                     else:
-                        future.set_result(None)
+                        future.set_result(failed_blocks)
                 finally:
                     wait_queue.task_done()
 
@@ -819,8 +802,9 @@ class OdKvStorageConnectorWorker:
         block_ids: list[int],
         *,
         cache_block_keys: bool = True,
+        layer_count: int = 1,
     ) -> list[_XdsSlice]:
-        """Prepare the layer-independent fields of an XDS transfer."""
+        """Prepare reusable slices for a transfer across adjacent layers."""
         hashes = [int(block_hash) for block_hash in block_hashes]
         block_count = len(block_ids)
         if len(hashes) != block_count:
@@ -832,39 +816,44 @@ class OdKvStorageConnectorWorker:
             [block_id * size for block_id in block_ids] if size else []
             for size in (self._physical_key_block_size, self._physical_val_block_size)
         ]
+        block_keys = (
+            self._storage_interface.batch_get_block_key(hashes)
+            if cache_block_keys and self._device_type == "npu"
+            else None
+        )
         slices: list[_XdsSlice] = []
-        io_slice = _XdsSlice()
-        # Keep fragment-major order when a slice boundary splits a fragment.
-        for fragment, (region, offset) in enumerate(self._xds_fragments):
-            length = self._len_cache[fragment]
-            start = 0
-            while start < block_count:
-                remaining = G_BATCH_IO_ACCEPTABLE_LENGTH - len(io_slice.block_ids)
-                count = min(block_count - start, remaining)
-                end = start + count
-                io_slice.block_hashes.extend(hashes[start:end])
-                io_slice.block_ids.extend(block_ids[start:end])
-                hbm_offsets = base_hbm_offsets[region][start:end]
-                if offset:
-                    hbm_offsets = [addr + offset for addr in hbm_offsets]
-                io_slice.hbm_offsets.extend(hbm_offsets)
-                io_slice.lengths.extend([length] * count)
-                io_slice.runs.append((fragment, count))
-                if count == remaining:
-                    slices.append(io_slice)
-                    io_slice = _XdsSlice()
-                start = end
+        io_slice = _XdsSlice(block_keys=[] if block_keys is not None else None)
+        for relative_layer in range(layer_count):
+            for fragment, (region, offset) in enumerate(self._xds_fragments):
+                length = self._len_cache[fragment]
+                start = 0
+                while start < block_count:
+                    remaining = G_BATCH_IO_ACCEPTABLE_LENGTH - len(io_slice.block_ids)
+                    count = min(block_count - start, remaining)
+                    end = start + count
+                    io_slice.block_hashes.extend(hashes[start:end])
+                    io_slice.block_ids.extend(block_ids[start:end])
+                    if block_keys is not None:
+                        assert io_slice.block_keys is not None
+                        io_slice.block_keys.extend(block_keys[start:end])
+                    hbm_offsets = base_hbm_offsets[region][start:end]
+                    if offset:
+                        hbm_offsets = [addr + offset for addr in hbm_offsets]
+                    io_slice.hbm_offsets.extend(hbm_offsets)
+                    io_slice.lengths.extend([length] * count)
+                    io_slice.runs.append((relative_layer, fragment, count))
+                    if count == remaining:
+                        slices.append(io_slice)
+                        io_slice = _XdsSlice(
+                            block_keys=[] if block_keys is not None else None
+                        )
+                    start = end
 
         if io_slice.block_ids:
             slices.append(io_slice)
-        if cache_block_keys and self._device_type == "npu":
-            for io_slice in slices:
-                io_slice.block_keys = self._storage_interface.batch_get_block_key(
-                    io_slice.block_hashes
-                )
         return slices
 
-    def _layer_xds_input(
+    def _xds_input(
         self,
         slices: list[_XdsSlice],
         layer_idx: int,
@@ -875,16 +864,18 @@ class OdKvStorageConnectorWorker:
         if not slices:
             return
         region_count = 1 if self._use_mla and self._device_type == "cuda" else 2
-        mr_base = (layer_idx - self._start_layer) * region_count
-        layer_offsets = self._off_cache[layer_idx]
 
         for idx, io_slice in enumerate(slices):
             mr_ids: list[int] = []
             storage_offsets: list[int] = []
-            for fragment, count in io_slice.runs:
+            for relative_layer, fragment, count in io_slice.runs:
+                actual_layer = layer_idx + relative_layer
+                mr_base = (actual_layer - self._start_layer) * region_count
                 region, _ = self._xds_fragments[fragment]
                 mr_ids.extend([mr_base + region] * count)
-                storage_offsets.extend([layer_offsets[fragment]] * count)
+                storage_offsets.extend(
+                    [self._off_cache[actual_layer][fragment]] * count
+                )
 
             name = f"{batch_id}_{io_seq}_{layer_idx}_{operation}_{idx}"
             yield WorkerBatchIoMetadata(
@@ -901,36 +892,41 @@ class OdKvStorageConnectorWorker:
                 block_key_list=io_slice.block_keys,
             )
 
-    def _enqueue_layer_load(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
-        """Queue a layer once. The caller holds batch.ready."""
-        if (
-            layer_idx >= self._start_layer + self._kv_cache_layer_num
-            or layer_idx in batch.pending_layers
-            or layer_idx in batch.layer_waits
-            or batch.error is not None
-        ):
+    def _enqueue_load_group(self, batch: _PrefixLoadBatch, start_layer: int) -> None:
+        layer_end = self._start_layer + self._kv_cache_layer_num
+        if start_layer >= layer_end:
+            batch.group = None
             return
 
-        self._async_layer_load_task_queue.enqueue(
-            self._async_submit_load_task, batch, layer_idx
+        if G_PREFIX_LOAD_LAYER_GROUP_SIZE < 1:
+            raise ValueError("The prefix load layer group size must be positive")
+        group = _PrefixLoadGroup(
+            start_layer, min(start_layer + G_PREFIX_LOAD_LAYER_GROUP_SIZE, layer_end)
         )
-        batch.pending_layers[layer_idx] = None
+        self._async_layer_load_task_queue.enqueue(
+            self._async_submit_load_task, batch, group
+        )
+        batch.group = group
 
-    def _async_submit_load_task(self, batch: _PrefixLoadBatch, layer_idx: int) -> None:
+    def _async_submit_load_task(
+        self, batch: _PrefixLoadBatch, group: _PrefixLoadGroup
+    ) -> None:
         try:
-            with batch.ready:
-                if batch.error is not None:
-                    return
-                slices = batch.slices
+            layer_count = group.end_layer - group.start_layer
+            slices = batch.slices_by_layer_count.get(layer_count)
             if slices is None:
-                slices = self.prepare_xds_input(batch.block_hashes, batch.block_ids)
-                with batch.ready:
-                    batch.slices = slices
-                    batch.ready.notify_all()
+                slices = self.prepare_xds_input(
+                    batch.block_hashes, batch.block_ids, layer_count=layer_count
+                )
+                batch.slices_by_layer_count[layer_count] = slices
 
             with get_module().stream(self._prefix_io_stream):
-                for io in self._layer_xds_input(
-                    slices, layer_idx, "prefix_load", batch.batch_id, batch.io_seq
+                for io in self._xds_input(
+                    slices,
+                    group.start_layer,
+                    "prefix_load",
+                    batch.batch_id,
+                    batch.io_seq,
                 ):
                     self._storage_interface.xds_get(
                         req_id=io.io_id,
@@ -946,24 +942,19 @@ class OdKvStorageConnectorWorker:
                     if self._device_type == "cuda":
                         event = get_module().Event()
                         event.record(self._prefix_io_stream)
-                    with batch.ready:
-                        submissions = batch.submitted[layer_idx]
-                        first_ready = not submissions
-                        submissions.append((io, event))
-                        if first_ready:
-                            batch.ready.notify_all()
+                    group.submissions.put((io, event))
         except Exception as exc:
-            with batch.ready:
-                batch.error = exc
-                batch.ready.notify_all()
+            group.error = exc
             raise
+        finally:
+            group.submissions.put(None)
 
     def start_load_kv(
         self,
         forward_context: "ForwardContext",
         connector_metadata: OdKvStorageConnectorMetadata,
     ) -> None:
-        """Start loading the first local layer and retain the block pairs for saves."""
+        """Start loading the first local layer group and retain the save blocks."""
         self._load_batch = None
         self._save_batch = None
         if self._kv_role == "kv_consumer":
@@ -995,8 +986,7 @@ class OdKvStorageConnectorWorker:
             load_batch = self._load_batch = _PrefixLoadBatch(
                 batch_id, io_seq, hit_hashes, hit_block_ids
             )
-            with load_batch.ready:
-                self._enqueue_layer_load(load_batch, self._start_layer)
+            self._enqueue_load_group(load_batch, self._start_layer)
 
         store_hashes: list[str] = []
         store_block_ids: list[int] = []
@@ -1009,7 +999,7 @@ class OdKvStorageConnectorWorker:
         )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
-        """Prefetch the next layer while waiting for this layer's slices."""
+        """Finish the current group before submitting the next group."""
         batch = self._load_batch
         if batch is None:
             return
@@ -1019,58 +1009,30 @@ class OdKvStorageConnectorWorker:
         if not self._start_layer <= layer_idx < layer_end:
             return
 
-        # Only one caller consumes the submissions for a layer. Other callers
-        # (for example another microbatch) share its completion or failure.
-        claimed: list[tuple[int, Future[None]]] = []
-        with batch.ready:
-            completion = batch.layer_waits.get(layer_idx)
-            if completion is None:
-                # Queue the current layer on demand if its predecessor was skipped.
-                self._enqueue_layer_load(batch, layer_idx)
-                self._enqueue_layer_load(batch, layer_idx + 1)
-
-                # Drain skipped layers ahead of this one in the submit queue so
-                # backpressure on an earlier GET cannot stall this layer.
-                for queued_layer in batch.pending_layers:
-                    if queued_layer == layer_idx:
-                        break
-                    if queued_layer not in batch.layer_waits:
-                        earlier = batch.layer_waits[queued_layer] = Future()
-                        claimed.append((queued_layer, earlier))
-                completion = batch.layer_waits[layer_idx] = Future()
-                claimed.append((layer_idx, completion))
-
-        for claimed_layer, result in claimed:
-            try:
-                self._wait_for_load_submissions(batch, claimed_layer)
-            except Exception as exc:
-                result.set_exception(exc)
-            else:
-                result.set_result(None)
-            finally:
-                with batch.ready:
-                    batch.pending_layers.pop(claimed_layer, None)
-        completion.result()
-
-    def _wait_for_load_submissions(
-        self, batch: _PrefixLoadBatch, layer_idx: int
-    ) -> None:
-        with batch.ready:
-            batch.ready.wait_for(lambda: batch.slices is not None or batch.error)
-            if batch.slices is None:
-                assert batch.error is not None
+        group = batch.group
+        if group is None or layer_idx < group.start_layer:
+            if batch.error is not None:
                 raise batch.error
-            io_count = len(batch.slices)
-            submissions = batch.submitted[layer_idx]
+            return
 
+        # Serialize group advancement. If an earlier hook was skipped, finish
+        # the intervening groups in order before allowing this layer to run.
+        with batch.wait_lock:
+            if batch.error is not None:
+                raise batch.error
+            try:
+                while (group := batch.group) and group.start_layer <= layer_idx:
+                    self._wait_for_load_group(group)
+                    self._enqueue_load_group(batch, group.end_layer)
+            except Exception as exc:
+                batch.error = exc
+                batch.group = None
+                raise
+
+    def _wait_for_load_group(self, group: _PrefixLoadGroup) -> None:
         wait_error = None
-        for _ in range(io_count):
-            with batch.ready:
-                batch.ready.wait_for(lambda: submissions or batch.error)
-                if not submissions:
-                    assert batch.error is not None
-                    raise batch.error
-                io, event = submissions.popleft()
+        while (submission := group.submissions.get()) is not None:
+            io, event = submission
             try:
                 ret, result_list = self._storage_interface.xds_wait(
                     io.io_id, io.io_num, self._load_wait_stream_id, record_event=event
@@ -1085,21 +1047,29 @@ class OdKvStorageConnectorWorker:
                     "get failed! io: %s, result_list: %s", io.batch_io_name, result_list
                 )
                 self._load_failure_block_ids.update(
-                    io.block_id_list[i]
-                    for i, result in enumerate(result_list)
-                    if result > 0
+                    self._failed_io_blocks(io, result_list)
                 )
 
+        if group.error is not None:
+            raise group.error
         if wait_error is not None:
             raise wait_error
 
     def _drain_prefetched_loads(self, batch: _PrefixLoadBatch) -> None:
-        # A forward can exit with submitted GETs whose layer hook never ran.
-        for layer_idx in batch.pending_layers:
+        # Drain the group already submitted without advancing the pipeline.
+        with batch.wait_lock:
+            group = batch.group
+            if group is None:
+                return
             try:
-                self._wait_for_load_submissions(batch, layer_idx)
+                self._wait_for_load_group(group)
             except Exception:
-                logger.exception("Failed to finish prefix load for layer %s", layer_idx)
+                logger.exception(
+                    "Failed to finish prefix load for group starting at layer %s",
+                    group.start_layer,
+                )
+            finally:
+                batch.group = None
 
     def _send_save_complete_layer_to_scheduler(
         self,
@@ -1107,40 +1077,47 @@ class OdKvStorageConnectorWorker:
         layer_idx: int,
         connector_metadata: OdKvStorageConnectorMetadata,
     ):
-        # logger.warning(f"income layer completion: req_id {req_ids}, layer_num {layer_idx}")
-
         self._shared_memory[self._tp_rank] = layer_idx
-
-        # fist check if req is last prefill chunk
-        need_send = False
-        for req_id in req_ids:
-            if connector_metadata.request_meta[req_id].is_last_chunk:
-                need_send = True
-                break
-
-        if not need_send:
+        if self._kv_role != "kv_producer" or not (
+            self._start_layer <= layer_idx < self._end_layer
+        ):
             return
 
-        if self._kv_role == "kv_producer":
+        early_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
+        send_early_response = False
+        with self._pd_progress_lock:
             for req_id in req_ids:
-                self._req_complete_layer_num[req_id] = layer_idx
+                if not connector_metadata.request_meta[req_id].is_last_chunk:
+                    continue
+                ready_end = self._pd_ready_layer_end.get(req_id, self._start_layer)
+                if layer_idx < ready_end:
+                    continue
+                if layer_idx > ready_end:
+                    self._pd_completed_layers.setdefault(req_id, set()).add(layer_idx)
+                    continue
+                new_end = layer_idx + 1
+                completed = self._pd_completed_layers.get(req_id)
+                if completed is not None:
+                    while new_end in completed:
+                        completed.remove(new_end)
+                        new_end += 1
+                    if not completed:
+                        self._pd_completed_layers.pop(req_id)
+                self._pd_ready_layer_end[req_id] = new_end
+                send_early_response |= ready_end <= early_layer < new_end
 
-        if self._kv_role == "kv_producer" and layer_idx == int(
-            self._total_num_hidden_layers * G_BEST_LAYER_RATE
-        ):
-            # to adjust pp, pipe is not a proper choice
-            # os.write(self._early_reqponse_write_event_fd, b'\x01')
+        if send_early_response:
             path = make_zmq_path(
                 "tcp", self._scheduler_host, self._scheduler_port + self._dp_rank
             )
             logger.warning(
-                f"income early response layer completion: req_id {req_ids}, layer_idx {layer_idx}, "
-                f"send to {path}"
+                "Early response ready for requests %s after layer %s, sending to %s",
+                req_ids,
+                layer_idx,
+                path,
             )
             with zmq_ctx(zmq.DEALER, path) as sock:
-                # here we just make it simple
-                pay_load = b"done"
-                sock.send_multipart([b"", pay_load])
+                sock.send_multipart([b"", b"done"])
 
     def _handle_store_failure(
         self,
@@ -1159,17 +1136,19 @@ class OdKvStorageConnectorWorker:
             if len(req_meta.persistent_block_ids[0]) == 0:
                 continue
             block_id_len = len(req_meta.full_block_ids[0])
-            for idx, block_id in enumerate(req_meta.full_block_ids[1]):
-                if block_id in failed_block_id_set:
-                    self._store_failure_block_ids[req_id][layer_idx].append(
-                        idx - block_id_len
-                    )
+            with self._pd_progress_lock:
+                layer_failures = self._store_failure_block_ids[req_id][layer_idx]
+                layer_failures.extend(
+                    idx - block_id_len
+                    for idx, block_id in enumerate(req_meta.full_block_ids[1])
+                    if block_id in failed_block_id_set
+                )
             if self._enable_failure_escape:
                 self._mooncake_plugin.update_need_send(
                     req_id,
                     req_meta.full_block_ids[1],
                     layer_idx,
-                    self._store_failure_block_ids[req_id][layer_idx],
+                    layer_failures,
                 )
 
     def _wait_for_store_layer(
@@ -1177,6 +1156,7 @@ class OdKvStorageConnectorWorker:
         batch: _PrefixSaveBatch,
         layer_idx: int,
         submitted: list[WorkerBatchIoMetadata],
+        end_event: int,
     ) -> None:
         assert batch.slices is not None
         failed_block_ids = []
@@ -1193,15 +1173,20 @@ class OdKvStorageConnectorWorker:
                 logger.error(
                     "put failed! io: %s, result list: %s", io.batch_io_name, result_list
                 )
-                failed_block_ids.extend(
-                    io.block_id_list[i]
-                    for i, result in enumerate(result_list)
-                    if result > 0
-                )
+                failed_block_ids.extend(self._failed_io_blocks(io, result_list))
 
         # A failed submission can leave slices without a waitable ID.
         for io_slice in batch.slices[len(submitted) :]:
             failed_block_ids.extend(io_slice.block_ids)
+        if (
+            failed_block_ids
+            and self._kv_role == "kv_producer"
+            and self._enable_failure_escape
+        ):
+            # Mooncake reads from HBM even when no PUT could wait on this event.
+            ret = acl.rt.synchronize_event(end_event)
+            if ret != 0:
+                raise RuntimeError(f"acl.rt.synchronize_event failed: {ret}")
         self._handle_store_failure(
             layer_idx, failed_block_ids, batch.connector_metadata
         )
@@ -1229,7 +1214,7 @@ class OdKvStorageConnectorWorker:
                     if ret != 0:
                         raise RuntimeError(f"acl.rt.stream_wait_event failed: {ret}")
 
-                    for io in self._layer_xds_input(
+                    for io in self._xds_input(
                         batch.slices,
                         layer_idx,
                         "prefix_save",
@@ -1252,7 +1237,7 @@ class OdKvStorageConnectorWorker:
                             )
                         submitted.append(io)
                 finally:
-                    self._wait_for_store_layer(batch, layer_idx, submitted)
+                    self._wait_for_store_layer(batch, layer_idx, submitted, end_event)
 
         finally:
             destroy_ret = acl.rt.destroy_event(end_event)
@@ -1343,31 +1328,32 @@ class OdKvStorageConnectorWorker:
         done_recving = set()
         recv_to_del = []
         # logger.error(f"rank {self._tp_rank} {self._recv_pd_resource_tracker.request_resources}")
-        for (
-            req_id,
-            req_resource,
-        ) in self._recv_pd_resource_tracker.request_resources.items():
-            if (
-                req_resource.local_complete_layer_num == self._end_layer
-                and req_resource.reported == False
-            ):
+        for req_id, req_resource in list(
+            self._recv_pd_resource_tracker.request_resources.items()
+        ):
+            if req_resource.acknowledged and not req_resource.reported:
                 done_recving.add(req_id)
+                self._load_failure_block_ids.update(req_resource.failed_block_ids)
                 req_resource.reported = True
-                if req_resource.remote_complete_layer_num == self._end_layer:
-                    recv_to_del.append(req_id)
+                recv_to_del.append(req_id)
 
         done_sending = set()
-        send_to_del = []
-        for req_id in self._req_send_finish_set:
-            done_sending.add(req_id)
-            send_to_del.append(req_id)
+        if self._kv_role == "kv_producer":
+            with self._pd_progress_lock:
+                # D can acknowledge before P finishes its request.
+                self._pd_finished_req_ids.update(
+                    req_id
+                    for req_id in finished_req_ids
+                    if req_id in self._pd_ready_layer_end
+                    or req_id in self._req_send_finish_set
+                )
+                done_sending = self._req_send_finish_set & self._pd_finished_req_ids
+                self._req_send_finish_set.difference_update(done_sending)
+                self._pd_finished_req_ids.difference_update(done_sending)
 
         # pop resources for all completed task
         for req_id in recv_to_del:
             self._recv_pd_resource_tracker.request_resources.pop(req_id)
-
-        for req_id in send_to_del:
-            self._req_send_finish_set.remove(req_id)
 
         return done_sending, done_recving
 

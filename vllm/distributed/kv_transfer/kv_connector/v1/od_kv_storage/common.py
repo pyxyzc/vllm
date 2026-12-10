@@ -46,6 +46,8 @@ PIPE_PATH = "/tmp/worker_scheduler_path"
 G_BEST_LAYER_RATE = 0.8
 G_STORAGE_ACCEPTABLE_LENGTH = 128 * 1024
 G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
+# Number of adjacent local layers in a prefix GET group.
+G_PREFIX_LOAD_LAYER_GROUP_SIZE = 3
 
 
 @dataclass
@@ -144,7 +146,7 @@ class PdDisaggResponse:
     req_id: list[str]
     transfer_id: list[str]
     layer_id: list[int]
-    store_failed_block_idxs: list[list[int]]
+    store_failed_block_idxs: list[list[list[int]]]
 
     def to_bytes(self) -> bytes:
         """object -> JSON byte streams"""
@@ -193,16 +195,19 @@ class PdDisaggSchedulerResourceTracker:
 
 @dataclass
 class PdDisaggWorkerReqResource:
-    block_ids: torch.Tensor
-    block_hashes: torch.Tensor
+    block_ids: list[int]
+    block_hashes: list[int]
     local_complete_layer_num: int
     remote_complete_layer_num: int
+    # Indexed relative to the first local layer of the PP rank.
     layer_failed_block_idx: list[list[int]]
-    reported: int
+    reported: bool
 
     # for mooncake transfer
     transfer_id: str
     remote_bootstrap_addr: str
+    acknowledged: bool = False
+    failed_block_ids: set[int] = field(default_factory=set)
 
 
 class PdDisaggWorkerResourceTracker:

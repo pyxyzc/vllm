@@ -424,7 +424,9 @@ class OdKvStorageConnectorScheduler:
                         "remote block num should be larger than local"
                     )
                     if num_remote_blocks > num_local_blocks:
-                        remote_block_hashes = remote_block_hashes[-num_local_blocks:]
+                        remote_block_hashes = remote_block_hashes[
+                            num_remote_blocks - num_local_blocks :
+                        ]
                     # Get unhashed blocks to pull from remote.
                     self._pd_resource_tracker.recv_request_resources[
                         request.request_id
@@ -547,10 +549,11 @@ class OdKvStorageConnectorScheduler:
             dump_vllm_block_ids = req_meta.vllm_block_ids[start_idx:end_idx]
             req_meta.token_processed += new_tokens
 
-        is_last_chunk = False
-        if self._kv_role == "kv_producer":
-            if req_meta.token_processed == req_meta.num_token_ids:
-                is_last_chunk = True
+        is_last_chunk = (
+            self._kv_role == "kv_producer"
+            and req_meta.is_pd_prefill
+            and req_meta.token_processed == req_meta.num_token_ids
+        )
 
         return PrefixMeta(
             (load_od_kv_block_hashes, load_vllm_block_ids),
