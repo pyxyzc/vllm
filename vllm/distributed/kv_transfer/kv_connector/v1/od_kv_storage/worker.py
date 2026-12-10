@@ -3,7 +3,7 @@ import collections
 import os
 import queue
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
     G_BATCH_IO_ACCEPTABLE_LENGTH,
     G_BEST_LAYER_RATE,
     G_PREFIX_LOAD_LAYER_GROUP_SIZE,
+    G_PREFIX_SAVE_LAYER_GROUP_SIZE,
     G_STORAGE_ACCEPTABLE_LENGTH,
     PIPE_PATH,
     SHM_NAME,
@@ -103,6 +104,12 @@ class _PrefixLoadBatch:
 
 
 @dataclass(slots=True)
+class _PendingSaveGroup:
+    layers: set[int] = field(default_factory=set)
+    streams: dict[int, "torch.Stream"] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
 class _PrefixSaveBatch:
     batch_id: int
     io_seq: int
@@ -110,7 +117,9 @@ class _PrefixSaveBatch:
     connector_metadata: OdKvStorageConnectorMetadata
     block_hashes: list[str]
     block_ids: list[int]
-    slices: list[_XdsSlice] | None = None
+    slices_by_layer_count: dict[int, list[_XdsSlice]] = field(default_factory=dict)
+    pending_groups: dict[int, _PendingSaveGroup] = field(default_factory=dict)
+    pending_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class OdKvStorageConnectorWorker:
@@ -1076,13 +1085,17 @@ class OdKvStorageConnectorWorker:
         req_ids: list[str],
         layer_idx: int,
         connector_metadata: OdKvStorageConnectorMetadata,
+        *,
+        layer_count: int = 1,
     ):
-        self._shared_memory[self._tp_rank] = layer_idx
+        layer_end = layer_idx + layer_count
+        self._shared_memory[self._tp_rank] = layer_end - 1
         if self._kv_role != "kv_producer" or not (
             self._start_layer <= layer_idx < self._end_layer
         ):
             return
 
+        layer_end = min(layer_end, self._end_layer)
         early_layer = int(self._total_num_hidden_layers * G_BEST_LAYER_RATE)
         send_early_response = False
         with self._pd_progress_lock:
@@ -1090,14 +1103,17 @@ class OdKvStorageConnectorWorker:
                 if not connector_metadata.request_meta[req_id].is_last_chunk:
                     continue
                 ready_end = self._pd_ready_layer_end.get(req_id, self._start_layer)
-                if layer_idx < ready_end:
+                if layer_end <= ready_end:
                     continue
                 if layer_idx > ready_end:
-                    self._pd_completed_layers.setdefault(req_id, set()).add(layer_idx)
+                    self._pd_completed_layers.setdefault(req_id, set()).update(
+                        range(layer_idx, layer_end)
+                    )
                     continue
-                new_end = layer_idx + 1
+                new_end = layer_end
                 completed = self._pd_completed_layers.get(req_id)
                 if completed is not None:
+                    completed.difference_update(range(layer_idx, layer_end))
                     while new_end in completed:
                         completed.remove(new_end)
                         new_end += 1
@@ -1113,7 +1129,7 @@ class OdKvStorageConnectorWorker:
             logger.warning(
                 "Early response ready for requests %s after layer %s, sending to %s",
                 req_ids,
-                layer_idx,
+                layer_end - 1,
                 path,
             )
             with zmq_ctx(zmq.DEALER, path) as sock:
@@ -1151,75 +1167,128 @@ class OdKvStorageConnectorWorker:
                     layer_failures,
                 )
 
-    def _wait_for_store_layer(
+    @staticmethod
+    def _record_failed_store_slice(
+        failed_by_layer: dict[int, set[int]],
+        start_layer: int,
+        io_slice: _XdsSlice,
+        results: list[int] | None,
+    ) -> None:
+        if results is not None and (
+            len(results) != len(io_slice.block_ids)
+            or not any(result > 0 for result in results)
+        ):
+            results = None
+        start = 0
+        for relative_layer, _, count in io_slice.runs:
+            end = start + count
+            if results is None:
+                failed = io_slice.block_ids[start:end]
+            else:
+                failed = [
+                    block_id
+                    for block_id, result in zip(
+                        io_slice.block_ids[start:end], results[start:end], strict=True
+                    )
+                    if result > 0
+                ]
+            if failed:
+                failed_by_layer.setdefault(start_layer + relative_layer, set()).update(
+                    failed
+                )
+            start = end
+
+    def _wait_for_store_group(
         self,
         batch: _PrefixSaveBatch,
-        layer_idx: int,
+        start_layer: int,
+        end_layer: int,
+        slices: list[_XdsSlice],
         submitted: list[WorkerBatchIoMetadata],
-        end_event: int,
+        events: list[int],
     ) -> None:
-        assert batch.slices is not None
-        failed_block_ids = []
-        for io in submitted:
+        failed_by_layer: dict[int, set[int]] = {}
+        for io, io_slice in zip(submitted, slices, strict=False):
             try:
-                ret, result_list = self._storage_interface.xds_wait(
+                ret, results = self._storage_interface.xds_wait(
                     io.io_id, io.io_num, self._prefix_io_stream_id
                 )
             except Exception:
-                logger.exception("put wait failed! io: %s", io.batch_io_name)
-                failed_block_ids.extend(io.block_id_list)
+                logger.exception("PUT wait failed: io=%s", io.batch_io_name)
+                self._record_failed_store_slice(
+                    failed_by_layer, start_layer, io_slice, None
+                )
                 continue
             if ret != 0:
-                logger.error(
-                    "put failed! io: %s, result list: %s", io.batch_io_name, result_list
+                logger.error("PUT failed: io=%s, results=%s", io.batch_io_name, results)
+                self._record_failed_store_slice(
+                    failed_by_layer, start_layer, io_slice, results
                 )
-                failed_block_ids.extend(self._failed_io_blocks(io, result_list))
 
-        # A failed submission can leave slices without a waitable ID.
-        for io_slice in batch.slices[len(submitted) :]:
-            failed_block_ids.extend(io_slice.block_ids)
-        if (
-            failed_block_ids
-            and self._kv_role == "kv_producer"
-            and self._enable_failure_escape
-        ):
-            # Mooncake reads from HBM even when no PUT could wait on this event.
-            ret = acl.rt.synchronize_event(end_event)
-            if ret != 0:
-                raise RuntimeError(f"acl.rt.synchronize_event failed: {ret}")
-        self._handle_store_failure(
-            layer_idx, failed_block_ids, batch.connector_metadata
-        )
+        for io_slice in slices[len(submitted) :]:
+            self._record_failed_store_slice(
+                failed_by_layer, start_layer, io_slice, None
+            )
+
+        if self._kv_role == "kv_producer":
+            if failed_by_layer and self._enable_failure_escape:
+                # The fallback reads HBM directly, including after a failed PUT.
+                for event in events:
+                    ret = acl.rt.synchronize_event(event)
+                    if ret != 0:
+                        raise RuntimeError(f"acl.rt.synchronize_event failed: {ret}")
+            # Make every fallback mapping visible before publishing the group.
+            for layer_idx in range(start_layer, end_layer):
+                self._handle_store_failure(
+                    layer_idx,
+                    sorted(failed_by_layer.get(layer_idx, ())),
+                    batch.connector_metadata,
+                )
         self._send_save_complete_layer_to_scheduler(
-            batch.req_ids, layer_idx, batch.connector_metadata
+            batch.req_ids,
+            start_layer,
+            batch.connector_metadata,
+            layer_count=end_layer - start_layer,
         )
 
-    def _sync_and_submit_save(
+    @staticmethod
+    def _destroy_save_events(events: list[int]) -> None:
+        for event in events:
+            ret = acl.rt.destroy_event(event)
+            if ret != 0:
+                logger.error(
+                    "acl.rt.destroy_event failed: event=%s, ret=%s", event, ret
+                )
+
+    def _sync_and_submit_save_group(
         self,
-        end_event,
-        layer_idx: int,
+        events: list[int],
+        start_layer: int,
+        end_layer: int,
         batch: _PrefixSaveBatch,
     ) -> None:
         try:
-            if batch.slices is None:
-                batch.slices = self.prepare_xds_input(
-                    batch.block_hashes, batch.block_ids
+            layer_count = end_layer - start_layer
+            slices = batch.slices_by_layer_count.get(layer_count)
+            if slices is None:
+                slices = self.prepare_xds_input(
+                    batch.block_hashes, batch.block_ids, layer_count=layer_count
                 )
+                batch.slices_by_layer_count[layer_count] = slices
             submitted: list[WorkerBatchIoMetadata] = []
             with get_module().stream(self._prefix_io_stream):
                 try:
-                    ret = acl.rt.stream_wait_event(
-                        self._prefix_io_stream.npu_stream, end_event
-                    )
-                    if ret != 0:
-                        raise RuntimeError(f"acl.rt.stream_wait_event failed: {ret}")
+                    for event in events:
+                        ret = acl.rt.stream_wait_event(
+                            self._prefix_io_stream.npu_stream, event
+                        )
+                        if ret != 0:
+                            raise RuntimeError(
+                                f"acl.rt.stream_wait_event failed: {ret}"
+                            )
 
                     for io in self._xds_input(
-                        batch.slices,
-                        layer_idx,
-                        "prefix_save",
-                        batch.batch_id,
-                        batch.io_seq,
+                        slices, start_layer, "prefix_save", batch.batch_id, batch.io_seq
                     ):
                         ret = self._storage_interface.xds_put(
                             req_id=io.io_id,
@@ -1237,16 +1306,37 @@ class OdKvStorageConnectorWorker:
                             )
                         submitted.append(io)
                 finally:
-                    self._wait_for_store_layer(batch, layer_idx, submitted, end_event)
-
+                    self._wait_for_store_group(
+                        batch, start_layer, end_layer, slices, submitted, events
+                    )
         finally:
-            destroy_ret = acl.rt.destroy_event(end_event)
-            if destroy_ret != 0:
-                logger.error(
-                    "acl.rt.destroy_event failed: event=%s, ret=%s",
-                    end_event,
-                    destroy_ret,
-                )
+            self._destroy_save_events(events)
+
+    def _enqueue_save_group(
+        self,
+        batch: _PrefixSaveBatch,
+        start_layer: int,
+        end_layer: int,
+        streams: Iterable[int],
+    ) -> None:
+        events: list[int] = []
+        try:
+            # One event per stream covers all of its writes for this group.
+            for stream in streams:
+                event, ret = acl.rt.create_event()
+                if ret != 0:
+                    raise RuntimeError(f"acl.rt.create_event failed: {ret}")
+                events.append(event)
+                ret = acl.rt.record_event(event, stream)
+                if ret != 0:
+                    raise RuntimeError(f"acl.rt.record_event failed: {ret}")
+
+            self._save_queue.enqueue(
+                self._sync_and_submit_save_group, events, start_layer, end_layer, batch
+            )
+        except Exception:
+            self._destroy_save_events(events)
+            raise
 
     def save_kv_layer(
         self,
@@ -1256,58 +1346,66 @@ class OdKvStorageConnectorWorker:
         connector_metadata: OdKvStorageConnectorMetadata,
         **kwargs,
     ) -> None:
-        """Start saving the KV cache of the layer from vLLM's paged buffer
-        to the connector.
-
-        Args:
-            layer_name (str): the name of the layer.
-            kv_layer (torch.Tensor): the paged KV buffer of the current
-                layer in vLLM.
-            attn_metadata (AttentionMetadata): the attention metadata.
-            **kwargs: additional arguments for the save operation.
-        """
-        if self._kv_role == "kv_consumer":
-            return
-
+        """Queue a PUT group when all its local layers have reached the save hook."""
         batch = self._save_batch
-        if batch is None:
+        if batch is None or self._kv_role == "kv_consumer":
             return
 
         layer_idx = extract_layer_index(layer_name)
+        layer_end = self._start_layer + self._kv_cache_layer_num
+        if not self._start_layer <= layer_idx < layer_end:
+            return
+
         if not batch.block_hashes:
             self._send_save_complete_layer_to_scheduler(
                 batch.req_ids, layer_idx, connector_metadata
             )
             return
 
-        end_event, ret = acl.rt.create_event()
-        if ret != 0:
-            raise RuntimeError(f"acl.rt.create_event failed: {ret}")
-        # acl.rt.record_event needs the raw ACL stream handle, not a torch.npu.Stream object
-        current_stream = get_module().current_stream()
-        ret = acl.rt.record_event(end_event, current_stream.npu_stream)
-        if ret != 0:
-            acl.rt.destroy_event(end_event)
-            raise RuntimeError(f"acl.rt.record_event failed: {ret}")
+        group_size = G_PREFIX_SAVE_LAYER_GROUP_SIZE
+        if group_size < 1:
+            raise ValueError("The prefix save layer group size must be positive")
+        local_layer = layer_idx - self._start_layer
+        group_start = self._start_layer + local_layer // group_size * group_size
+        group_end = min(group_start + group_size, layer_end)
+        stream = get_module().current_stream()
 
-        self._save_queue.enqueue(
-            self._sync_and_submit_save, end_event, layer_idx, batch
-        )
+        with batch.pending_lock:
+            group = batch.pending_groups.get(group_start)
+            if group is None:
+                group = batch.pending_groups[group_start] = _PendingSaveGroup()
+            group.layers.add(layer_idx)
+            group.streams[stream.npu_stream] = stream
+            if len(group.layers) == group_end - group_start:
+                self._enqueue_save_group(batch, group_start, group_end, group.streams)
+                del batch.pending_groups[group_start]
 
     def wait_for_save(self):
-        """
-        Block until all the save operations is done. This is called
-        as the forward context exits to ensure that the async saving
-        from save_kv_layer is complete before finishing the forward.
-
-        This prevents overwrites of paged KV buffer before saving done.
-        """
-        # Drain prefetched reads before waiting for writes on the shared stream.
+        """Finish writes before the forward releases the paged KV buffers."""
         if self._load_batch is not None:
             self._drain_prefetched_loads(self._load_batch)
-        self._save_queue.join()
-        self._save_batch = None
-        self._load_batch = None
+
+        try:
+            batch = self._save_batch
+            if batch is not None:
+                # A forward can end without every registered layer running.
+                # Save only the contiguous runs whose hooks actually ran.
+                with batch.pending_lock:
+                    for group in batch.pending_groups.values():
+                        runs = groupby(
+                            enumerate(sorted(group.layers)),
+                            key=lambda pair: pair[1] - pair[0],
+                        )
+                        for _, run in runs:
+                            layers = [layer_idx for _, layer_idx in run]
+                            self._enqueue_save_group(
+                                batch, layers[0], layers[-1] + 1, group.streams
+                            )
+                    batch.pending_groups.clear()
+        finally:
+            self._save_queue.join()
+            self._save_batch = None
+            self._load_batch = None
 
     def get_finished(
         self, finished_req_ids: set[str]

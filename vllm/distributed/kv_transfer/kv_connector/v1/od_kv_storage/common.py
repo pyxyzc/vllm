@@ -48,6 +48,8 @@ G_STORAGE_ACCEPTABLE_LENGTH = 128 * 1024
 G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
 # Number of adjacent local layers in a prefix GET group.
 G_PREFIX_LOAD_LAYER_GROUP_SIZE = 3
+# Number of adjacent local layers in a prefix PUT group.
+G_PREFIX_SAVE_LAYER_GROUP_SIZE = 3
 
 
 @dataclass
