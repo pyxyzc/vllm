@@ -45,11 +45,8 @@ PIPE_PATH = "/tmp/worker_scheduler_path"
 # best layer rate
 G_BEST_LAYER_RATE = 0.8
 G_STORAGE_ACCEPTABLE_LENGTH = 128 * 1024
+# Descriptor limit for a single XDS packet and for the worker's shared window.
 G_BATCH_IO_ACCEPTABLE_LENGTH = 1024
-# Number of adjacent local layers in a prefix GET group.
-G_PREFIX_LOAD_LAYER_GROUP_SIZE = 3
-# Number of adjacent local layers in a prefix PUT group.
-G_PREFIX_SAVE_LAYER_GROUP_SIZE = 3
 
 
 @dataclass

@@ -156,7 +156,7 @@ class XPUStorageInterface:
 
             tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
         OUTPUT:
-            status (0 failed, 1 succeed)
+            submission status (0 on success, nonzero on failure)
             TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
         """
 
@@ -221,7 +221,7 @@ class XPUStorageInterface:
 
             tips: k/v用同一个key，对应block hash list放入两个相同key，对应不同的offset等值
         OUTPUT:
-            status (0 failed, 1 succeed)
+            submission status (0 on success, nonzero on failure)
             TODO：算子接口待回复out tensor在该接口内感知每个block的IO成功/失败情况
         """
 
@@ -262,7 +262,7 @@ class XPUStorageInterface:
 
     def xds_wait(
         self, req_id: str | int, output_len: int, stream_id: int, record_event=None
-    ) -> int:
+    ) -> tuple[int, list[int]]:
         id = self._str_to_int_id(req_id) if isinstance(req_id, str) else req_id
         # logger.error(f"wait for task {id}")
 
