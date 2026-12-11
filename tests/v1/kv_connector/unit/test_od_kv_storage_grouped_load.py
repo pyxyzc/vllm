@@ -186,16 +186,17 @@ def test_grouped_prefix_gets_wait_before_submitting_next_group(
 
 
 @pytest.mark.parametrize(
-    ("has_blocks", "fallback_failed"),
+    ("block_count", "fallback_failed"),
     [
-        pytest.param(True, None, id="read"),
-        pytest.param(False, None, id="already-local"),
-        pytest.param(True, False, id="mooncake"),
-        pytest.param(True, True, id="mooncake-failed"),
+        pytest.param(1, None, id="read"),
+        pytest.param(100, None, id="split"),
+        pytest.param(0, None, id="already-local"),
+        pytest.param(1, False, id="mooncake"),
+        pytest.param(1, True, id="mooncake-failed"),
     ],
 )
 def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
-    od_worker_module, monkeypatch, has_blocks, fallback_failed
+    od_worker_module, monkeypatch, block_count, fallback_failed
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
         PdDisaggReqMeta,
@@ -212,8 +213,8 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
     resources = {}
     worker._recv_pd_resource_tracker = SimpleNamespace(request_resources=resources)
     meta = PdDisaggReqMeta(
-        local_block_ids=[4] if has_blocks else [],
-        remote_block_hashes=[123] if has_blocks else [],
+        local_block_ids=list(range(4, 4 + block_count)),
+        remote_block_hashes=list(range(123, 123 + block_count)),
         remote_engine_id=12,
         remote_host="localhost",
         remote_port=1234,
@@ -232,6 +233,8 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
         assert request.req_id == ["d-req"]
         assert request.transfer_id == ["p-req"]
         assert not resources["d-req"].acknowledged
+        assert not pending
+        assert not wait_counts
         (cursor,) = request.layer_id
         requests.append(cursor)
         events.append(("query", cursor))
@@ -261,7 +264,8 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
         )
         assert all(layer < ready_layer for layer in layers)
         assert len(layers) == len(kwargs["block_hash_list"])
-        assert kwargs["block_hash_list"] == [123] * len(layers)
+        assert 0 < len(layers) <= module.G_BATCH_IO_ACCEPTABLE_LENGTH
+        assert set(kwargs["block_hash_list"]).issubset(meta.remote_block_hashes)
         events.append(("get", tuple(dict.fromkeys(layers))))
         pending[kwargs["req_id"]] = len(layers)
         return 0
@@ -300,7 +304,7 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
     worker._read_blocks("tcp://localhost:1234", [("d-req", meta)], 0, wait_queue, 42)
 
     zmq_context.assert_called_once()
-    assert requests[-1] == worker._end_layer
+    assert requests == [5, 7, worker._end_layer]
     assert not pending
     assert not wait_counts
     assert resources["d-req"].acknowledged
@@ -314,16 +318,28 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
             ("fallback-done", 5),
         ]
         assert events[5] == ("query", 7)
-    elif has_blocks:
+    elif block_count == 1:
         assert events == [
             ("query", 5),
             ("get", (5, 6)),
             ("wait", 6),
             ("query", 7),
-            ("get", (7, 8, 9)),
-            ("wait", 9),
+            ("get", (7, 8, 9, 10)),
+            ("wait", 12),
+            ("query", 11),
+        ]
+    elif block_count:
+        # Four ready layers with three fragments per block split 1200
+        # descriptors across two GETs in the same round.
+        assert events == [
+            ("query", 5),
+            ("get", (5, 6)),
+            ("wait", 600),
+            ("query", 7),
+            ("get", (7, 8, 9, 10)),
             ("get", (10,)),
-            ("wait", 3),
+            ("wait", 1024),
+            ("wait", 176),
             ("query", 11),
         ]
     else:

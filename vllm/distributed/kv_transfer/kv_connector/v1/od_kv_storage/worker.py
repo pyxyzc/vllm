@@ -565,13 +565,9 @@ class OdKvStorageConnectorWorker:
                 fallback_blocks: dict[str, set[int]] = {}
 
                 for request_id, resource in resources.items():
-                    start_layer = resource.local_complete_layer_num
-                    if start_layer == resource.remote_complete_layer_num:
+                    group_end = resource.remote_complete_layer_num
+                    if resource.local_complete_layer_num == group_end:
                         continue
-                    group_end = min(
-                        start_layer + G_PREFIX_LOAD_LAYER_GROUP_SIZE,
-                        resource.remote_complete_layer_num,
-                    )
                     group_ends[request_id] = group_end
                     try:
                         reads, fallback_layers, failed_blocks = (
@@ -711,8 +707,6 @@ class OdKvStorageConnectorWorker:
         grouped_req = self.group_kv_pull(connector_metadata)
         if not grouped_req:
             return
-        if G_PREFIX_LOAD_LAYER_GROUP_SIZE < 1:
-            raise ValueError("The prefix load layer group size must be positive")
 
         context, ret = acl.rt.get_context()
         if ret != 0:
