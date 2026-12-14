@@ -148,7 +148,7 @@ class PdDisaggResponse:
     req_id: list[str]
     transfer_id: list[str]
     layer_id: list[int]
-    store_failed_block_idxs: list[list[list[int]]]
+    store_failed_block_idxs: list[list[int]]
 
     def to_bytes(self) -> bytes:
         """object -> JSON byte streams"""
@@ -197,19 +197,16 @@ class PdDisaggSchedulerResourceTracker:
 
 @dataclass
 class PdDisaggWorkerReqResource:
-    block_ids: list[int]
-    block_hashes: list[int]
+    block_ids: torch.Tensor
+    block_hashes: torch.Tensor
     local_complete_layer_num: int
     remote_complete_layer_num: int
-    # Indexed relative to the first local layer of the PP rank.
     layer_failed_block_idx: list[list[int]]
-    reported: bool
+    reported: int
 
     # for mooncake transfer
     transfer_id: str
     remote_bootstrap_addr: str
-    acknowledged: bool = False
-    failed_block_ids: set[int] = field(default_factory=set)
 
 
 class PdDisaggWorkerResourceTracker:
