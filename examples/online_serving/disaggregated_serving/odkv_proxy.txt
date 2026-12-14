@@ -1,0 +1,383 @@
+"""Linux / Python 3.11+; one Proxy process, one P and one D.
+
+Protocol assumptions: P writes SHM before FIFO, emits at most one early
+notification per request, and never emits it after its final HTTP response.
+Proxy and P must share the SHM/FIFO namespace. Pickle writers must be trusted.
+"""
+
+import argparse
+import asyncio
+import logging
+import math
+import os
+import pickle
+import struct
+import uuid
+from contextlib import asynccontextmanager, suppress
+from multiprocessing import shared_memory
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.background import BackgroundTask
+
+logger = logging.getLogger("odkv_proxy")
+SHM_SIZE = 1024 * 1024
+
+
+class EarlyRespChannel:
+    def __init__(self):
+        tag = uuid.uuid4().hex
+        self.shm_name = f"vllm_shm_{tag}"
+        self.fifo_path = f"/tmp/vllm_fifo_{tag}"
+        self.fifo_fd = None
+        self.loop = None
+        self.waiter = None
+        self.shm = shared_memory.SharedMemory(
+            name=self.shm_name, create=True, size=SHM_SIZE
+        )
+        try:
+            os.mkfifo(self.fifo_path, mode=0o600)
+            self.fifo_fd = os.open(self.fifo_path, os.O_RDWR | os.O_NONBLOCK)
+            self.reset()
+        except BaseException:
+            self.close()
+            raise
+        logger.info("early channel: shm=%s fifo=%s", self.shm_name, self.fifo_path)
+
+    def params(self):
+        return {
+            "do_remote_decode": True,
+            "do_remote_prefill": False,
+            "dynamo_early_response_shm_path": self.shm_name,
+            "dynamo_early_response_shm_size": SHM_SIZE,
+            "dynamo_early_response_pipe_path": self.fifo_path,
+        }
+
+    def reset(self):
+        # Called under p_lock, only when the previous channel use is settled.
+        if self.waiter is not None:
+            raise RuntimeError("previous FIFO waiter is still registered")
+        while True:
+            try:
+                if not os.read(self.fifo_fd, 4096):
+                    break
+            except BlockingIOError:
+                break
+        self.shm.buf[:] = b"\x00" * SHM_SIZE
+
+    def start_wait(self):
+        if self.waiter is not None:
+            raise RuntimeError("only one FIFO waiter is allowed")
+        self.loop = asyncio.get_running_loop()
+        self.waiter = self.loop.create_future()
+        self.loop.add_reader(self.fifo_fd, self._on_readable)
+        return self.waiter
+
+    def _on_readable(self):
+        if self.waiter.done():
+            return
+        try:
+            if not os.read(self.fifo_fd, 1):
+                return
+            size = struct.unpack_from(">I", self.shm.buf)[0]
+            if not 0 < size <= SHM_SIZE - 4:
+                raise ValueError(f"invalid early payload length: {size}")
+            params = pickle.loads(bytes(self.shm.buf[4:4 + size]))
+            if not isinstance(params, dict) or not params:
+                raise ValueError("early params must be a nonempty dict")
+        except BlockingIOError:
+            return
+        except Exception as exc:
+            self.waiter.set_exception(exc)
+        else:
+            self.waiter.set_result(params)
+        # One notification per request. Do not keep polling a ready FIFO.
+        self.loop.remove_reader(self.fifo_fd)
+
+    def stop_wait(self):
+        # Synchronous cleanup: no worker thread and no 0.5-second stop delay.
+        if self.waiter is not None:
+            self.loop.remove_reader(self.fifo_fd)
+            if not self.waiter.done():
+                self.waiter.cancel()
+            elif not self.waiter.cancelled():
+                self.waiter.exception()  # retrieve a raced exception, if any
+            self.waiter = None
+
+    def close(self):
+        self.stop_wait()
+        if self.fifo_fd is not None:
+            os.close(self.fifo_fd)
+            self.fifo_fd = None
+        with suppress(FileNotFoundError):
+            os.unlink(self.fifo_path)
+        self.shm.close()
+        with suppress(FileNotFoundError):
+            self.shm.unlink()
+
+
+class ProxyState:
+    def __init__(self, prefill, decode, prefill_timeout, decode_timeout):
+        self.prefill_timeout = prefill_timeout
+        self.prefill = httpx.AsyncClient(
+            base_url=prefill, timeout=httpx.Timeout(prefill_timeout, connect=10)
+        )
+        self.decode = httpx.AsyncClient(
+            base_url=decode, timeout=httpx.Timeout(decode_timeout, connect=10)
+        )
+        self.prefill_slots = asyncio.Semaphore(16)
+        self.http_tasks = set()
+        self.closing = False
+
+    def require_ready(self):
+        if self.closing:
+            raise HTTPException(503, "proxy is shutting down")
+
+    def start_http_task(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.http_tasks.add(task)
+
+        def reap(done):
+            self.http_tasks.discard(done)
+            if not done.cancelled():
+                error = done.exception()
+                if error is not None:
+                    logger.warning("prefill HTTP task failed: %r", error)
+
+        # Always register, including when HTTP and early complete together.
+        task.add_done_callback(reap)
+        return task
+
+    async def close(self):
+        self.closing = True
+
+        pending = list(self.http_tasks)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(self.prefill.aclose(), self.decode.aclose())
+
+def auth_headers():
+    key = os.environ.get("OPENAI_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def log_params(params, source):
+    if not params:
+        logger.info("%s response has no KV params; using local/prefix fallback", source)
+        return
+    summary = {k: v for k, v in params.items()
+               if k not in ("remote_block_hashes", "remote_block_hashes_high")}
+    hashes = params.get("remote_block_hashes")
+    summary["num_remote_blocks"] = len(hashes) if isinstance(hashes, (list, tuple)) else 0
+    logger.info("using %s KV params: %s", source, summary)
+
+
+async def fetch_prefill_params(state, endpoint, req_data, channel):
+    p_req = {k: v for k, v in req_data.items() if k != "kv_transfer_params"}
+    p_req["stream"] = False
+    p_req.pop("stream_options", None)
+    if "max_completion_tokens" in p_req:
+        p_req["max_completion_tokens"] = 1
+        p_req.pop("max_tokens", None)
+    else:
+        p_req["max_tokens"] = 1
+    p_req["kv_transfer_params"] = channel.params()
+    final_received = False
+
+    async def http_request():
+        nonlocal final_received
+        # Also bounds the final HTTP task after early params have been consumed.
+        try:
+            async with asyncio.timeout(state.prefill_timeout):
+                logger.info("proxy -> prefill %s %s", state.prefill.base_url, endpoint)
+                response = await state.prefill.post(
+                    endpoint, json=p_req, headers=auth_headers()
+                )
+                final_received = True
+                try:
+                    if response.status_code != 200:
+                        raise HTTPException(response.status_code, response.text)
+                    body = response.json()
+                    if not isinstance(body, dict):
+                        raise ValueError("prefill response must be an object")
+                    params = body.get("kv_transfer_params")
+                    if params is not None and not isinstance(params, dict):
+                        raise ValueError("kv_transfer_params must be an object")
+                    return params or None
+                finally:
+                    await response.aclose()
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise HTTPException(504, "prefill HTTP timeout") from exc
+        except (httpx.RequestError, ValueError) as exc:
+            logger.exception("prefill HTTP failed: final_received=%s cause=%r", final_received, exc)
+            raise HTTPException(502, "invalid or unavailable prefill response") from exc
+
+
+    early = channel.start_wait()
+    http_task = state.start_http_task(http_request())
+    settled = False
+    try:
+        done, _ = await asyncio.wait(
+            {http_task, early}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if early in done:
+            try:
+                params = early.result()
+            except Exception:
+                logger.exception("invalid early response; waiting for final response")
+            else:
+                settled = True
+                log_params(params, "early")
+                return params
+
+        params = await http_task
+        settled = True
+        log_params(params, "final")
+        return params
+    finally:
+        channel.stop_wait()
+        if not settled:
+            http_task.cancel()
+
+
+
+async def prefill_stage(state, endpoint, req_data):
+    state.require_ready()
+    try:
+        async with asyncio.timeout(state.prefill_timeout):
+            async with state.prefill_slots:
+                state.require_ready()
+                channel = EarlyRespChannel()
+                try:
+                    return await fetch_prefill_params(
+                        state, endpoint, req_data, channel
+                    )
+                finally:
+                    channel.close()
+    except TimeoutError as exc:
+        raise HTTPException(504, "prefill stage/queue timeout") from exc
+
+
+async def handle_request(request, endpoint):
+    logger.info("proxy <- client %s", endpoint)
+    state = request.app.state.proxy
+    state.require_ready()
+    try:
+        req_data = await request.json()
+    except ValueError as exc:
+        raise HTTPException(400, "request body must be valid JSON") from exc
+    if not isinstance(req_data, dict):
+        raise HTTPException(400, "request body must be a JSON object")
+    if "stream" in req_data and not isinstance(req_data["stream"], bool):
+        raise HTTPException(400, "stream must be a boolean")
+
+    params = await prefill_stage(state, endpoint, req_data)
+    d_req = {k: v for k, v in req_data.items() if k != "kv_transfer_params"}
+    if params:
+        d_req["kv_transfer_params"] = params
+
+    logger.info("proxy -> decode %s %s", state.decode.base_url, endpoint)
+    try:
+        if req_data.get("stream"):
+            upstream_request = state.decode.build_request(
+                "POST", endpoint, json=d_req, headers=auth_headers()
+            )
+            upstream = await state.decode.send(upstream_request, stream=True)
+            if upstream.status_code != 200:
+                try:
+                    detail = (await upstream.aread()).decode(errors="replace")
+                    raise HTTPException(upstream.status_code, detail)
+                finally:
+                    await upstream.aclose()
+
+            async def generate():
+                try:
+                    async for chunk in upstream.aiter_bytes():
+                        yield chunk
+                except httpx.RequestError:
+                    # Headers already sent: log and terminate, cannot return 502 now.
+                    logger.exception("decode stream interrupted")
+                    raise
+                finally:
+                    await upstream.aclose()
+
+            return StreamingResponse(
+                generate(), media_type="text/event-stream",
+                background=BackgroundTask(upstream.aclose),
+            )
+
+        response = await state.decode.post(endpoint, json=d_req, headers=auth_headers())
+        try:
+            if response.status_code != 200:
+                raise HTTPException(response.status_code, response.text)
+            return Response(content=response.content, media_type="application/json")
+        finally:
+            await response.aclose()
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "decode upstream timeout") from exc
+    except httpx.RequestError as exc:
+        raise HTTPException(502, "decode upstream unavailable") from exc
+
+
+def create_app(prefill, decode, prefill_timeout=300.0, decode_timeout=300.0):
+    @asynccontextmanager
+    async def lifespan(app):
+        state = ProxyState(prefill, decode, prefill_timeout, decode_timeout)
+        app.state.proxy = state
+        try:
+            yield
+        finally:
+            await state.close()
+
+    app = FastAPI(lifespan=lifespan)
+
+    @app.post("/v1/completions")
+    async def completions(request: Request):
+        return await handle_request(request, "/v1/completions")
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request):
+        return await handle_request(request, "/v1/chat/completions")
+
+    @app.get("/health")
+    async def health():
+        state = app.state.proxy
+        ok = not state.closing
+        return JSONResponse(
+            {"status": "ok" if ok else "unavailable",
+            "detail": None if ok else "proxy is shutting down"},
+            status_code=200 if ok else 503,
+        )
+
+    return app
+
+
+def positive_seconds(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("timeout must be positive and finite")
+    return number
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="1P1D proxy for OdKvStorageConnector")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8001)
+    parser.add_argument("--prefill", required=True, help="single prefill URL")
+    parser.add_argument("--decode", required=True, help="single decode URL")
+    parser.add_argument("--prefill-timeout", type=positive_seconds, default=300.0)
+    parser.add_argument("--decode-timeout", type=positive_seconds, default=300.0)
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    args = parse_args()
+    uvicorn.run(
+        create_app(args.prefill, args.decode, args.prefill_timeout, args.decode_timeout),
+        host=args.host, port=args.port,
+    )
