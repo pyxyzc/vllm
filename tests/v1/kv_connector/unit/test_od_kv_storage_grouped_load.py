@@ -336,17 +336,17 @@ def test_prefix_gets_share_budget_with_inflight_layer_put(
 
 
 @pytest.mark.parametrize(
-    ("block_count", "fallback_failed"),
+    ("block_count", "mooncake", "failed_put"),
     [
-        pytest.param(1, None, id="read"),
-        pytest.param(100, None, id="split"),
-        pytest.param(0, None, id="already-local"),
-        pytest.param(1, False, id="mooncake"),
-        pytest.param(1, True, id="mooncake-failed"),
+        pytest.param(1, False, False, id="read"),
+        pytest.param(100, False, False, id="split"),
+        pytest.param(0, False, False, id="already-local"),
+        pytest.param(1, True, False, id="mooncake"),
+        pytest.param(1, True, True, id="mooncake-failed-put"),
     ],
 )
-def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
-    od_worker_module, monkeypatch, block_count, fallback_failed
+def test_grouped_pd_gets_follow_producer_readiness(
+    od_worker_module, monkeypatch, block_count, mooncake, failed_put
 ):
     from vllm.distributed.kv_transfer.kv_connector.v1.od_kv_storage.common import (
         PdDisaggReqMeta,
@@ -357,7 +357,8 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
     module = od_worker_module
     worker = _mock_worker(module, monkeypatch, layer_count=6)
     worker._kv_role = "kv_consumer"
-    worker._enable_failure_escape = fallback_failed is not None
+    worker._enable_failure_escape = mooncake
+    worker._req_send_finish_set = set()
     worker._pd_async_load_stream = [object()]
     worker._pd_async_load_stream_id = [17]
     resources = {}
@@ -379,20 +380,26 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
 
     def send(payload):
         request = PdDisaggRequest.from_bytes(payload)
-        assert request.req_id == ["d-req"]
-        assert request.transfer_id == ["p-req"]
-        assert not resources["d-req"].acknowledged
         assert not pending
-        (cursor,) = request.layer_id
-        requests.append(cursor)
-        events.append(("query", cursor))
+        if request.req_id:
+            assert request.req_id == ["d-req"]
+            assert request.transfer_id == ["p-req"]
+            (cursor,) = request.layer_id
+            requests.append(cursor)
+            events.append(("query", cursor))
+        else:
+            assert request.req_id == request.transfer_id == request.layer_id == []
+            assert resources["d-req"].local_complete_layer_num == worker._end_layer
+            events.append(("query", None))
 
     def recv():
         nonlocal ready_layer
+        if events[-1] == ("query", None):
+            return PdDisaggResponse([], [], [], []).to_bytes()
         cursor = requests[-1]
-        ready_layer = {5: 7, 7: 11, 11: 11}[cursor]
+        ready_layer = {5: 7, 7: 11}[cursor]
         failures = [
-            [-1] if fallback_failed is not None and layer == 5 else []
+            [-1] if failed_put and layer == 5 else []
             for layer in range(cursor, ready_layer)
         ]
         return PdDisaggResponse(
@@ -402,8 +409,12 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
             [failures],
         ).to_bytes()
 
-    socket = SimpleNamespace(send=send, recv=recv, setsockopt=Mock())
-    zmq_context = Mock(return_value=nullcontext(socket))
+    def open_socket(socket_type, path):
+        assert socket_type == module.zmq.REQ
+        assert path == "tcp://localhost:1234"
+        return nullcontext(SimpleNamespace(send=send, recv=recv))
+
+    zmq_context = Mock(side_effect=open_socket)
     monkeypatch.setattr(module, "zmq_ctx", zmq_context)
 
     def submit(**kwargs):
@@ -430,16 +441,8 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
 
     def start_fallback(pulls):
         pull = pulls[meta.remote_engine_id]["d-req"]
-        assert pull.layer_idxs == [5]
         assert pull.local_block_ids == [[4]]
-        events.append(("fallback-start", 5))
-
-        def finish_fallback():
-            assert not resources["d-req"].acknowledged
-            events.append(("fallback-done", 5))
-            return {"d-req"} if fallback_failed else set()
-
-        return SimpleNamespace(result=finish_fallback)
+        events.append(("mooncake", tuple(pull.layer_idxs)))
 
     worker._storage_interface.xds_get.side_effect = submit
     worker._storage_interface.xds_wait.side_effect = wait
@@ -455,20 +458,22 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
     )
     read.result(timeout=5)
 
-    zmq_context.assert_called_once()
-    assert requests == [5, 7, worker._end_layer]
+    assert zmq_context.call_count == 3
+    assert requests == [5, 7]
     assert not pending
-    assert resources["d-req"].acknowledged
     assert resources["d-req"].local_complete_layer_num == worker._end_layer
-    if fallback_failed is not None:
-        assert events[:5] == [
+    if mooncake:
+        assert events == [
             ("query", 5),
-            ("get", (6,)),
-            ("wait", 3),
-            ("fallback-start", 5),
-            ("fallback-done", 5),
+            ("get", (6,) if failed_put else (5, 6)),
+            ("wait", 3 if failed_put else 6),
+            ("mooncake", (5, 6)),
+            ("query", 7),
+            ("get", (7, 8, 9, 10)),
+            ("wait", 12),
+            ("mooncake", (7, 8, 9, 10)),
+            ("query", None),
         ]
-        assert events[5] == ("query", 7)
     elif block_count == 1:
         assert events == [
             ("query", 5),
@@ -477,7 +482,7 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
             ("query", 7),
             ("get", (7, 8, 9, 10)),
             ("wait", 12),
-            ("query", 11),
+            ("query", None),
         ]
     elif block_count:
         # Four ready layers with three fragments per block split 1200
@@ -491,11 +496,11 @@ def test_grouped_pd_gets_follow_producer_readiness_and_acknowledge_completion(
             ("wait", 1024),
             ("get", (10,)),
             ("wait", 176),
-            ("query", 11),
+            ("query", None),
         ]
     else:
-        assert events == [("query", cursor) for cursor in requests]
+        assert events == [("query", 5), ("query", 7), ("query", None)]
 
     assert worker.get_finished(set()) == (set(), {"d-req"})
-    expected_failures = {4} if fallback_failed else set()
-    assert worker.get_block_ids_with_load_errors() == expected_failures
+    assert worker.get_finished(set()) == (set(), set())
+    assert not worker.get_block_ids_with_load_errors()

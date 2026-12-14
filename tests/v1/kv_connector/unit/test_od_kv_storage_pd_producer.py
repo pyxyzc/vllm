@@ -5,7 +5,7 @@ from collections import defaultdict
 from concurrent.futures import Future
 from contextlib import nullcontext
 from itertools import count
-from threading import Lock, Thread
+from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,94 +23,6 @@ def od_modules():
     )
 
     return common, scheduler, worker
-
-
-def test_pd_early_response_releases_only_after_final_ack(od_modules, monkeypatch):
-    common, _, module = od_modules
-    worker = module.OdKvStorageConnectorWorker.__new__(
-        module.OdKvStorageConnectorWorker
-    )
-    worker._kv_role = "kv_producer"
-    worker._start_layer = 3
-    worker._end_layer = worker._total_num_hidden_layers = 10
-    worker._shared_memory = [0]
-    worker._tp_rank = 0
-    worker._dp_rank = 0
-    worker._scheduler_host = "localhost"
-    worker._scheduler_port = 64127
-    worker._pd_progress_lock = Lock()
-    worker._pd_ready_layer_end = {}
-    worker._pd_completed_layers = {}
-    worker._pd_finished_req_ids = set()
-    worker._req_send_finish_set = set()
-    worker._store_failure_block_ids = {"req": {4: [-1]}}
-    worker._recv_pd_resource_tracker = SimpleNamespace(request_resources={})
-    worker._enable_failure_escape = True
-    worker._mooncake_plugin = Mock()
-    socket = Mock()
-    monkeypatch.setattr(module, "zmq_ctx", lambda *_args: nullcontext(socket))
-    metadata = common.OdKvStorageConnectorMetadata(
-        request_meta={"req": SimpleNamespace(is_last_chunk=True)}
-    )
-
-    def query(cursor):
-        return worker._pd_layer_progress(
-            common.PdDisaggRequest(["decode"], ["req"], [cursor])
-        )
-
-    assert query(3).layer_id == [3]
-    worker._send_save_complete_layer_to_scheduler(["req"], 4, metadata)
-    assert query(3).layer_id == [3]
-    worker._send_save_complete_layer_to_scheduler(["req"], 3, metadata)
-    assert query(3).layer_id == [5]
-    worker._send_save_complete_layer_to_scheduler(["req"], 8, metadata)
-    socket.send_multipart.assert_not_called()
-    worker._send_save_complete_layer_to_scheduler(["req"], 5, metadata, layer_count=3)
-    worker._send_save_complete_layer_to_scheduler(["req"], 8, metadata)
-    socket.send_multipart.assert_called_once_with([b"", b"done"])
-    response = query(3)
-    assert response.layer_id == [9]
-    assert response.store_failed_block_idxs == [[[], [-1], [], [], [], []]]
-
-    worker._send_save_complete_layer_to_scheduler(["req"], 9, metadata)
-    assert query(9).layer_id == [10]
-    assert worker._store_failure_block_ids["req"][4] == [-1]
-    assert worker.get_finished(set())[0] == set()
-
-    response = query(10)
-    assert response.layer_id == [10]
-    assert response.store_failed_block_idxs == [[]]
-    worker._mooncake_plugin.finish_sending.assert_called_once_with("req")
-    assert worker.get_finished(set())[0] == set()
-    assert worker.get_finished({"req"})[0] == {"req"}
-    assert worker.get_finished(set())[0] == set()
-
-
-def test_pd_full_local_hit_still_registers_terminal_ack(od_modules):
-    common, module, _ = od_modules
-    scheduler = module.OdKvStorageConnectorScheduler.__new__(
-        module.OdKvStorageConnectorScheduler
-    )
-    scheduler._pd_resource_tracker = common.PdDisaggSchedulerResourceTracker()
-    request = SimpleNamespace(
-        request_id="decode",
-        kv_transfer_params={
-            "do_remote_prefill": True,
-            "remote_block_hashes": [10, 11],
-            "remote_host": "localhost",
-            "remote_port": 42343,
-            "remote_complete_layer_num": 8,
-            "transfer_id": "prefill",
-        },
-    )
-    blocks = Mock()
-
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
-
-    blocks.get_unhashed_block_ids.assert_not_called()
-    resource = scheduler._pd_resource_tracker.recv_request_resources["decode"]
-    assert resource.block_ids == resource.block_hashes == []
-    assert resource.transfer_id == "prefill"
 
 
 def _make_store_worker(module, start_layer, layer_count):
@@ -140,7 +52,9 @@ def _make_store_worker(module, start_layer, layer_count):
     return worker
 
 
-def _mock_put_worker(module, monkeypatch, start_layer, layer_count, block_count=1):
+def _mock_put_worker(
+    module, monkeypatch, start_layer, layer_count, block_count=1, *, mock_publish=True
+):
     worker = _make_store_worker(module, start_layer, layer_count)
     worker._kv_role = "kv_both"
     worker._enable_failure_escape = False
@@ -154,7 +68,8 @@ def _mock_put_worker(module, monkeypatch, start_layer, layer_count, block_count=
         }
     )
     worker._save_batch = module._PrefixSaveBatch(0, 0, ["req"], metadata, *blocks)
-    worker._send_save_complete_layer_to_scheduler = Mock()
+    if mock_publish:
+        worker._send_save_complete_layer_to_scheduler = Mock()
     worker._save_queue = Mock()
     worker._save_queue.enqueue.side_effect = lambda fn, *args: fn(*args)
 
@@ -177,30 +92,24 @@ def _mock_put_worker(module, monkeypatch, start_layer, layer_count, block_count=
 
 
 @pytest.mark.parametrize("submit_put", [False, True], ids=["rejected", "wait-failed"])
-def test_pd_failed_put_waits_for_mooncake_source(od_modules, monkeypatch, submit_put):
+def test_pd_failed_put_records_each_layer_before_publication(
+    od_modules, monkeypatch, submit_put
+):
     _, _, module = od_modules
-    worker, _, runtime, metadata = _mock_put_worker(
+    worker, _, _, metadata = _mock_put_worker(
         module, monkeypatch, start_layer=3, layer_count=2, block_count=2
     )
     worker._kv_role = "kv_producer"
-    worker._enable_failure_escape = True
-    worker._pd_progress_lock = Lock()
     worker._store_failure_block_ids = defaultdict(lambda: defaultdict(list))
-    sequence = []
-    worker._mooncake_plugin = SimpleNamespace(
-        update_need_send=lambda *args: sequence.append(("fallback", args[2]))
-    )
-    worker._send_save_complete_layer_to_scheduler.side_effect = (
-        lambda _req_ids, layer_idx, *_args, **_kwargs: sequence.append(
-            ("publish", layer_idx)
-        )
-    )
+    published = []
 
-    def synchronize_event(event):
-        sequence.append(("sync", event))
-        return 0
+    def publish(req_ids, layer_idx, connector_metadata):
+        assert req_ids == ["req"]
+        assert connector_metadata is metadata
+        failures = worker._store_failure_block_ids["req"].get(layer_idx, [])
+        published.append((layer_idx, failures.copy()))
 
-    runtime.synchronize_event.side_effect = synchronize_event
+    worker._send_save_complete_layer_to_scheduler.side_effect = publish
     storage = worker._storage_interface
     worker.save_kv_layer("model.layers.3.self_attn", None, None, metadata)
 
@@ -214,18 +123,71 @@ def test_pd_failed_put_waits_for_mooncake_source(od_modules, monkeypatch, submit
         with pytest.raises(RuntimeError, match="xds_put"):
             worker.save_kv_layer("model.layers.4.self_attn", None, None, metadata)
 
-    assert sequence == [
-        ("fallback", 3),
-        ("publish", 3),
-        ("sync", 18),
-        ("fallback", 4),
-        ("publish", 4),
-    ]
-    assert worker._store_failure_block_ids["req"] == {
-        3: [],
-        4: [-1] if submit_put else [-2, -1],
-    }
+    assert published == [(3, []), (4, [-1] if submit_put else [-2, -1])]
     assert storage.xds_wait.call_count == (2 if submit_put else 1)
+
+
+def test_pd_early_response_at_threshold_and_finish_on_last_layer(
+    od_modules, monkeypatch
+):
+    common, _, module = od_modules
+    # Layer 10 is the threshold for 13 layers, inside a three-layer group.
+    worker, _, _, metadata = _mock_put_worker(
+        module, monkeypatch, start_layer=0, layer_count=13, mock_publish=False
+    )
+    worker._kv_role = "kv_producer"
+    worker._total_num_hidden_layers = 13
+    worker._shared_memory = [0]
+    worker._dp_rank = worker._pp_rank = 0
+    worker._tp_size = worker._pp_size = 1
+    worker._scheduler_host = worker._pd_listen_host = "localhost"
+    worker._scheduler_port = 64127
+    worker._pd_listen_port = 42343
+    worker._req_complete_layer_num = {}
+    worker._req_send_finish_set = set()
+    worker._store_failure_block_ids = defaultdict(lambda: defaultdict(list))
+    worker._recv_pd_resource_tracker = SimpleNamespace(request_resources={})
+    metadata.request_meta["req"].is_last_chunk = True
+
+    notifications = []
+    scheduler = Mock()
+    scheduler.send_multipart.side_effect = lambda msg: notifications.append(
+        (worker._req_complete_layer_num["req"], msg)
+    )
+    monkeypatch.setattr(module, "zmq_ctx", lambda *_args: nullcontext(scheduler))
+
+    for layer_idx in range(12):
+        worker.save_kv_layer(
+            f"model.layers.{layer_idx}.self_attn", None, None, metadata
+        )
+    assert notifications == [(10, [b"", b"done"])]
+    assert worker._req_complete_layer_num["req"] == 11
+
+    def query(cursor):
+        packet = common.PdDisaggRequest(["decode"], ["req"], [cursor])
+        socket = Mock()
+        socket.recv_multipart.side_effect = [(b"peer", b"", packet.to_bytes())]
+        monkeypatch.setattr(module, "zmq_ctx", lambda *_args: nullcontext(socket))
+        # Stop the listener when the single mocked query has been consumed.
+        with pytest.raises(StopIteration):
+            worker._decode_layer_request_listener(Mock())
+        socket.send_multipart.assert_called_once()
+        return common.PdDisaggResponse.from_bytes(
+            socket.send_multipart.call_args.args[0][2]
+        )
+
+    assert query(9).layer_id == [12]
+    assert worker.get_finished(set())[0] == set()
+
+    monkeypatch.setattr(module, "zmq_ctx", lambda *_args: nullcontext(scheduler))
+    worker.save_kv_layer("model.layers.12.self_attn", None, None, metadata)
+    assert notifications == [(10, [b"", b"done"])]
+    assert worker._req_complete_layer_num["req"] == 12
+    response = query(12)
+    assert response.layer_id == [13]
+    assert response.store_failed_block_idxs == [[[]]]
+    assert worker.get_finished(set())[0] == {"req"}
+    assert worker.get_finished(set())[0] == set()
 
 
 @pytest.mark.parametrize(("start_layer", "layer_count"), [(0, 6), (5, 5)])
